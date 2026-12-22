@@ -1,0 +1,77 @@
+# snapread 示例配置. 复制到 ~/.config/snapread/config.toml 后按需修改.
+# 未设置的项使用默认值; 修改后可用 `snapread config validate` 校验.
+
+[capture]
+# 抓图后端: auto | dms | grim | portal | gnome | macos | win | x11
+# auto 目前按可用性选择; M1 仅实现 dms, 其他后端在 M4 实现.
+backend = "auto"
+# 是否默认进入标注模式 (旧开关, 标注后端由 [annotate] 控制).
+annotate_mode = false
+
+[annotate]
+# 标注后端: auto | host | external | builtin | none
+# auto 按 order 选第一个可用后端; host 使用宿主标注, external 调用外部命令.
+backend = "auto"
+# auto 模式下的候选顺序, 不能为空.
+order = ["host", "external", "builtin"]
+# external 后端的命令模板, 占位符 {in} 为输入图, {out} 为输出图.
+external_command = "satty --filename {in} --output-filename {out} --fullscreen"
+
+[ocr]
+# OCR 引擎: auto | rapidocr_py | llm
+# rapidocr_py 调用 Python helper, llm 调用 OpenAI 兼容 vision 接口.
+engine = "rapidocr_py"
+# RapidOCR 使用的 Python 解释器路径, 支持 ~ 展开.
+# 默认复用 gradia-capture 的 venv; 若不存在可按 README 用 uv 创建.
+rapidocr_python = "~/.local/share/gradia-capture/venv/bin/python"
+# OCR helper 脚本路径, 由 scripts/install.sh 安装到这里.
+rapidocr_helper = "~/.local/share/snapread/ocr_helper.py"
+# RapidOCR 语言类型, 默认 ch (中英文).
+lang = "ch"
+# OCR 子进程超时时间, 单位毫秒, 必须大于 0.
+timeout_ms = 20000
+
+[ocr.llm]
+# OpenAI 兼容接口的基础地址, 不含 endpoint.
+base_url = "https://api.deepseek.com"
+# 聊天补全接口路径.
+endpoint = "/chat/completions"
+# 模型名; 留空表示未配置 LLM OCR, 需要自行填写支持图片的模型.
+model = ""
+# 保存 API key 的环境变量名, 不要直接把 key 写进配置文件.
+api_key_env = "DEEPSEEK_API_KEY"
+# 代理模式: system | direct | custom
+proxy_mode = "system"
+# proxy_mode = "custom" 时使用的代理地址, 例如 http://127.0.0.1:7890.
+proxy = ""
+
+[translate]
+# 翻译引擎: inherit | google | llm
+# inherit 在 OCR 为 llm 时继承其 LLM 配置, 否则回退 google.
+engine = "inherit"
+# 目标语言: zh-CN | zh-TW | en | ja | ko | fr | de | es | ru | pt | it | ar
+target_lang = "zh-CN"
+
+[translate.google]
+# Google 翻译的代理模式: system | direct | custom
+proxy_mode = "system"
+
+[translate.llm]
+# 留空表示完全继承 [ocr.llm] 的 base_url/endpoint/model/api_key_env/proxy/timeout_ms;
+# 如需单独指定, 可在此覆盖对应字段, 例如 model = "text-model".
+
+[panel]
+# 结果面板后端: auto | gtk-layer | gtk-window | none (面板在 M2 实现).
+backend = "auto"
+# 是否记住面板位置与尺寸 (写入 state.json).
+remember_position = true
+# 自动复制模式: text | translation | both
+copy_mode = "both"
+
+[notify]
+# 是否启用桌面通知 (通知适配器在 M3/M4 实现).
+enabled = true
+
+[general]
+# 界面语言: 留空时按 LANG 环境变量检测, 可选 zh-CN / en 等.
+lang = ""
