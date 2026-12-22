@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/snapread-core",
+    "crates/snapread-adapters",
+    "crates/snapread-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["tls", "proxy-from-env"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+snapread-core = { path = "crates/snapread-core" }
+snapread-adapters = { path = "crates/snapread-adapters" }

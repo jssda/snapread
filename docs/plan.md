@@ -222,6 +222,19 @@ hl.bind("Print", hl.dsp.exec_cmd("snapread capture region"))
 ```
 （`Ctrl+Print` / `Alt+Print` 不动。）
 
+## M0 契约验证结论
+
+完整实测记录见 `docs/contract-dms.md`。要点：
+
+- `dms screenshot full --dir <dir> --filename probe.png --no-notify --no-clipboard --json` 成功时退出码 0，
+  文件精确写到 `<dir>/probe.png`，stdout JSON 字段为 `status/path/width/height/scale/mime`；
+  不带 `--json` 时 stdout 只输出文件绝对路径。
+- 失败时（如 Wayland 连接失败）退出码 1 且不生成文件；带 `--json` 时 stdout 为
+  `{"status":"error","error":"..."}`，不带时 stderr 输出 `Error: ...`。
+- `dms screenshot region` / `draw` / `scroll` 为交互模式，本轮未运行，取消退出码与 draw 输出路径待人工验证。
+- 环境：`dms` 在 `/usr/bin/dms`；`grim`、`slurp`、`satty` 未安装；Hyprland 0.55.2；
+  DSH shell 默认未导出 `WAYLAND_DISPLAY` 与 `HYPRLAND_INSTANCE_SIGNATURE`，调用 dms 前需确保两者存在。
+
 ## 里程碑
 
 | 阶段 | 内容 | 验收 |
