@@ -1,0 +1,11 @@
+[package]
+name = "snapread-annotate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+snapread-core.workspace = true
+gtk4.workspace = true
+gtk4-layer-shell.workspace = true
+cairo-rs.workspace = true

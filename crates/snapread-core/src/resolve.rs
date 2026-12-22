@@ -153,6 +153,7 @@ pub fn resolve_annotate(
         AnnotateBackendKind::Auto => {
             for step in order {
                 match step {
+                    AnnotateStep::Builtin => return Ok(AnnotateChoice::Builtin),
                     AnnotateStep::Host if host_available => return Ok(AnnotateChoice::Host),
                     AnnotateStep::External if external_available => {
                         return Ok(AnnotateChoice::External)
@@ -352,7 +353,7 @@ mod tests {
         );
         assert_eq!(
             resolve_annotate(AnnotateBackendKind::Auto, &order, false, false).unwrap(),
-            AnnotateChoice::None
+            AnnotateChoice::Builtin
         );
         assert_eq!(
             resolve_annotate(AnnotateBackendKind::Auto, &order, true, false).unwrap(),
@@ -389,6 +390,37 @@ mod tests {
         );
         assert_eq!(
             resolve_annotate(AnnotateBackendKind::None, &order, true, true).unwrap(),
+            AnnotateChoice::None
+        );
+    }
+
+    #[test]
+    fn default_order_prefers_builtin_but_manual_host_and_external_work() {
+        let default_order = vec![
+            AnnotateStep::Builtin,
+            AnnotateStep::Host,
+            AnnotateStep::External,
+        ];
+        assert_eq!(
+            resolve_annotate(AnnotateBackendKind::Auto, &default_order, true, true).unwrap(),
+            AnnotateChoice::Builtin
+        );
+        assert_eq!(
+            resolve_annotate(AnnotateBackendKind::Auto, &default_order, false, false).unwrap(),
+            AnnotateChoice::Builtin
+        );
+        assert_eq!(
+            resolve_annotate(AnnotateBackendKind::Host, &default_order, true, true).unwrap(),
+            AnnotateChoice::Host
+        );
+        assert_eq!(
+            resolve_annotate(AnnotateBackendKind::External, &default_order, true, true).unwrap(),
+            AnnotateChoice::External
+        );
+
+        let no_builtin = vec![AnnotateStep::Host, AnnotateStep::External];
+        assert_eq!(
+            resolve_annotate(AnnotateBackendKind::Auto, &no_builtin, false, false).unwrap(),
             AnnotateChoice::None
         );
     }
