@@ -14,8 +14,8 @@ snapread 是一个跨平台截图、标注、OCR、翻译与结果面板工具, 
   - 翻译: `google`、`llm` 与 `inherit`。
   - 标注: `host` (DMS 宿主标注, 仅抓图阶段可用)、`external` (外部命令模板)、`none`; `builtin` 后端目前返回未实现错误。
   - CLI 命令 `capture`、`ocr`、`translate`、`annotate`、`doctor`、`config`、`selftest`。
-  - 当前 `snapread capture` 在终端输出原文与译文, 尚未弹出结果面板。
-- M2 面板待做: `panel-gtk-layer` / `panel-gtk-window` 并排结果面板、引擎与语言下拉、重新识别、复制、位置记忆、加载与错误条。`[panel]` 配置项已可解析, 但 M1 尚未实现面板显示。
+  - `snapread capture` 默认弹出 GTK4 结果面板（`--no-panel` / `SNAPREAD_NO_PANEL` / `--json` 时输出到 stdout）。
+- M2 面板已完成: `snapread-panel` crate（gtk4 0.11 + gtk4-layer-shell 0.8），layer-shell 与普通窗自动选择、并排文本、引擎/语言下拉、重新识别、复制、位置记忆、错误条；验证记录见 `docs/m2-verification.md`（GUI 交互待人工验证）。
 - M3 收尾待做: 标注开关完整接入、通知、i18n 收尾、键位与安装流程完善。
 - M4 可选适配器待做: capture-gnome/macos/win、builtin 标注器、macOS/Windows OCR 等 (capture-grim/portal/x11 已在 M1b 实现)。
 

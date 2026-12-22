@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::config::CopyMode;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OcrLine {
     pub text: String,
@@ -101,18 +103,38 @@ pub struct TranslateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LangOption {
+    pub code: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelModel {
     pub original: String,
     pub translation: Option<String>,
+    pub ocr_engine: String,
+    pub translate_engine: String,
     pub target_lang: String,
+    pub available_ocr_engines: Vec<String>,
+    pub available_translate_engines: Vec<String>,
+    pub target_langs: Vec<LangOption>,
     pub error: Option<String>,
+    pub copy_mode: CopyMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RerunRequest {
+    pub ocr_engine: Option<String>,
+    pub translate_engine: Option<String>,
+    pub target_lang: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelOutcome {
     Closed,
     CopiedOriginal,
     CopiedTranslation,
+    Rerun(RerunRequest),
 }
 
 #[cfg(test)]
@@ -183,5 +205,42 @@ mod tests {
             assert_eq!(CaptureMode::parse(mode.as_str()).unwrap(), mode);
         }
         assert!(CaptureMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn panel_model_and_outcome_carry_choices() {
+        let model = PanelModel {
+            original: "hello".into(),
+            translation: Some("你好".into()),
+            ocr_engine: "rapidocr_py".into(),
+            translate_engine: "google".into(),
+            target_lang: "zh-CN".into(),
+            available_ocr_engines: vec!["rapidocr_py".into(), "llm".into()],
+            available_translate_engines: vec!["google".into(), "llm".into()],
+            target_langs: vec![LangOption {
+                code: "zh-CN".into(),
+                label: "简体中文".into(),
+            }],
+            error: Some("boom".into()),
+            copy_mode: CopyMode::Both,
+        };
+        assert_eq!(model.available_ocr_engines.len(), 2);
+        assert_eq!(model.target_langs[0].code, "zh-CN");
+
+        let rerun = PanelOutcome::Rerun(RerunRequest {
+            ocr_engine: Some("llm".into()),
+            translate_engine: Some("google".into()),
+            target_lang: Some("ja".into()),
+        });
+        assert_eq!(
+            rerun,
+            PanelOutcome::Rerun(RerunRequest {
+                ocr_engine: Some("llm".into()),
+                translate_engine: Some("google".into()),
+                target_lang: Some("ja".into()),
+            })
+        );
+        assert_ne!(rerun, PanelOutcome::Closed);
+        assert_eq!(RerunRequest::default().ocr_engine, None);
     }
 }

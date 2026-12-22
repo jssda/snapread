@@ -1,12 +1,39 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::model::LangOption;
+
 pub const TARGET_LANGS: [&str; 12] = [
     "zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "ar",
 ];
 
+pub const TARGET_LANG_OPTIONS: [(&str, &str); 12] = [
+    ("zh-CN", "简体中文"),
+    ("zh-TW", "繁體中文"),
+    ("en", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("ru", "Русский"),
+    ("pt", "Português"),
+    ("it", "Italiano"),
+    ("ar", "العربية"),
+];
+
 pub fn is_supported_target_lang(lang: &str) -> bool {
     TARGET_LANGS.contains(&lang)
+}
+
+pub fn target_lang_options() -> Vec<LangOption> {
+    TARGET_LANG_OPTIONS
+        .iter()
+        .map(|(code, label)| LangOption {
+            code: (*code).to_string(),
+            label: (*label).to_string(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -140,12 +167,15 @@ impl ProxyMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
 pub enum PanelBackend {
     #[default]
+    #[serde(rename = "auto")]
     Auto,
+    #[serde(rename = "gtk_layer", alias = "gtk-layer")]
     GtkLayer,
+    #[serde(rename = "gtk_window", alias = "gtk-window")]
     GtkWindow,
+    #[serde(rename = "none")]
     None,
 }
 
@@ -153,8 +183,8 @@ impl PanelBackend {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::GtkLayer => "gtk-layer",
-            Self::GtkWindow => "gtk-window",
+            Self::GtkLayer => "gtk_layer",
+            Self::GtkWindow => "gtk_window",
             Self::None => "none",
         }
     }
@@ -757,5 +787,23 @@ api_key_env = "K"
             assert!(is_supported_target_lang(lang));
         }
         assert!(!is_supported_target_lang("xx"));
+        let options = target_lang_options();
+        assert_eq!(options.len(), 12);
+        for (option, code) in options.iter().zip(TARGET_LANGS) {
+            assert_eq!(option.code, code);
+            assert!(!option.label.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn panel_backend_accepts_both_spellings() {
+        let snake = Config::from_toml_str("[panel]\nbackend = \"gtk_layer\"\n").unwrap();
+        assert_eq!(snake.panel.backend, PanelBackend::GtkLayer);
+        assert_eq!(snake.panel.backend.as_str(), "gtk_layer");
+        let kebab = Config::from_toml_str("[panel]\nbackend = \"gtk-window\"\n").unwrap();
+        assert_eq!(kebab.panel.backend, PanelBackend::GtkWindow);
+        let none = Config::from_toml_str("[panel]\nbackend = \"none\"\n").unwrap();
+        assert_eq!(none.panel.backend, PanelBackend::None);
+        assert!(Config::from_toml_str("[panel]\nbackend = \"bogus\"\n").is_err());
     }
 }

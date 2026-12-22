@@ -1,6 +1,7 @@
 use crate::model::{CaptureOutput, CaptureRequest, OcrResult, TranslateRequest, Translation};
 use crate::traits::{AnnotateBackend, CaptureBackend, OcrEngine, TranslateEngine};
 use crate::{Result, SnapreadError};
+use std::path::Path;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,64 @@ pub struct PipelineRequest<'a> {
     pub translate: Option<&'a dyn TranslateEngine>,
     pub combined_translate: bool,
     pub target_lang: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OcrTranslateOutput {
+    pub ocr: OcrResult,
+    pub translation: Option<Translation>,
+    pub translation_error: Option<String>,
+    pub total_ms: u64,
+}
+
+pub fn run_ocr_translate(
+    image: &Path,
+    ocr: &dyn OcrEngine,
+    translate: Option<&dyn TranslateEngine>,
+    combined_translate: bool,
+    target_lang: &str,
+) -> Result<OcrTranslateOutput> {
+    let started = Instant::now();
+    let mut translation = None;
+    let mut translation_error = None;
+
+    if let Some(translator) = translate {
+        if combined_translate {
+            if let Some((ocr_result, combined_translation)) =
+                ocr.recognize_with_translation(image, target_lang)?
+            {
+                return Ok(OcrTranslateOutput {
+                    ocr: ocr_result,
+                    translation: Some(combined_translation),
+                    translation_error: None,
+                    total_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
+        let ocr_result = ocr.recognize(image)?;
+        let translate_req = TranslateRequest {
+            text: ocr_result.text.clone(),
+            target_lang: target_lang.to_string(),
+        };
+        match translator.translate(&translate_req) {
+            Ok(value) => translation = Some(value),
+            Err(err) => translation_error = Some(err.message()),
+        }
+        return Ok(OcrTranslateOutput {
+            ocr: ocr_result,
+            translation,
+            translation_error,
+            total_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let ocr_result = ocr.recognize(image)?;
+    Ok(OcrTranslateOutput {
+        ocr: ocr_result,
+        translation: None,
+        translation_error,
+        total_ms: started.elapsed().as_millis() as u64,
+    })
 }
 
 pub fn run_pipeline(req: &PipelineRequest<'_>) -> Result<PipelineOutput> {
@@ -444,5 +503,82 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.exit_code(), crate::ExitCode::Canceled);
         assert_eq!(empty_text_error().exit_code(), crate::ExitCode::Failure);
+    }
+
+    #[test]
+    fn rerun_ocr_translate_uses_existing_image() {
+        let ocr_calls = Arc::new(Mutex::new(Vec::new()));
+        let translate_calls = Arc::new(Mutex::new(Vec::new()));
+        let ocr = StubOcr {
+            calls: ocr_calls.clone(),
+            text: "hello".into(),
+            combined: None,
+        };
+        let translate = StubTranslate {
+            calls: translate_calls.clone(),
+            fail: false,
+        };
+        let image = PathBuf::from("/tmp/x/saved.png");
+        let output = run_ocr_translate(&image, &ocr, Some(&translate), false, "ja").unwrap();
+        assert_eq!(ocr_calls.lock().unwrap()[0], image);
+        assert_eq!(translate_calls.lock().unwrap()[0].target_lang, "ja");
+        assert_eq!(output.ocr.text, "hello");
+        assert_eq!(output.translation.unwrap().translation, "[ja] hello");
+        assert!(output.translation_error.is_none());
+    }
+
+    #[test]
+    fn rerun_ocr_translate_keeps_original_on_translate_error() {
+        let ocr = StubOcr {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            text: "hello".into(),
+            combined: None,
+        };
+        let translate = StubTranslate {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            fail: true,
+        };
+        let output = run_ocr_translate(
+            Path::new("/tmp/x/saved.png"),
+            &ocr,
+            Some(&translate),
+            false,
+            "zh-CN",
+        )
+        .unwrap();
+        assert_eq!(output.ocr.text, "hello");
+        assert!(output.translation.is_none());
+        assert!(output
+            .translation_error
+            .as_deref()
+            .unwrap()
+            .contains("network down"));
+    }
+
+    #[test]
+    fn rerun_ocr_translate_supports_combined_call() {
+        let ocr_calls = Arc::new(Mutex::new(Vec::new()));
+        let translate_calls = Arc::new(Mutex::new(Vec::new()));
+        let ocr = StubOcr {
+            calls: ocr_calls.clone(),
+            text: String::new(),
+            combined: Some(("hello".into(), "你好".into())),
+        };
+        let translate = StubTranslate {
+            calls: translate_calls.clone(),
+            fail: false,
+        };
+        let output = run_ocr_translate(
+            Path::new("/tmp/x/saved.png"),
+            &ocr,
+            Some(&translate),
+            true,
+            "zh-CN",
+        )
+        .unwrap();
+        assert_eq!(ocr_calls.lock().unwrap().len(), 1);
+        assert!(translate_calls.lock().unwrap().is_empty());
+        assert_eq!(output.ocr.text, "hello");
+        assert_eq!(output.translation.unwrap().translation, "你好");
     }
 }
