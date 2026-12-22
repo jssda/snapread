@@ -118,20 +118,6 @@ impl AnnotateBackend for ExternalAnnotate {
     }
 }
 
-pub struct BuiltinAnnotate;
-
-impl AnnotateBackend for BuiltinAnnotate {
-    fn name(&self) -> &str {
-        "builtin"
-    }
-
-    fn annotate(&self, _img: &Path) -> Result<PathBuf> {
-        Err(SnapreadError::Unavailable(
-            "builtin 标注后端尚未实现（M4）".into(),
-        ))
-    }
-}
-
 pub struct UnavailableAnnotate {
     name: &'static str,
     message: String,
@@ -301,12 +287,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_returns_unavailable() {
-        let err = BuiltinAnnotate
+    fn unavailable_annotate_returns_unavailable() {
+        let backend = UnavailableAnnotate::new("builtin", "not supported");
+        let err = backend
             .annotate(Path::new("/tmp/whatever.png"))
             .unwrap_err();
         assert!(matches!(err, SnapreadError::Unavailable(_)));
-        assert_eq!(BuiltinAnnotate.name(), "builtin");
+        assert_eq!(backend.name(), "builtin");
     }
 
     #[test]

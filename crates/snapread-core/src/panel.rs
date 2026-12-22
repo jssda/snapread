@@ -27,6 +27,7 @@ impl PanelPhase {
 pub enum PanelUpdate {
     Started { stage: PanelStage },
     OcrReady { original: String },
+    OcrOnlyReady { original: String },
     TranslationReady { translation: String },
     Failed { stage: PanelStage, error: String },
 }
@@ -35,6 +36,7 @@ pub enum PanelUpdate {
 pub enum RerunPlan {
     TranslateOnly,
     OcrAndTranslate,
+    OcrOnly,
 }
 
 pub fn decide_rerun_plan(
@@ -87,7 +89,7 @@ impl PanelViewState {
 
     pub fn begin_job(&mut self, plan: RerunPlan) {
         self.phase = match plan {
-            RerunPlan::OcrAndTranslate => PanelPhase::Recognizing,
+            RerunPlan::OcrAndTranslate | RerunPlan::OcrOnly => PanelPhase::Recognizing,
             RerunPlan::TranslateOnly => PanelPhase::Translating,
         };
         self.translation = None;
@@ -112,6 +114,13 @@ impl PanelViewState {
                 self.original = original;
                 self.translation = None;
                 self.phase = PanelPhase::Translating;
+                self.error = None;
+                self.failed_stage = None;
+            }
+            PanelUpdate::OcrOnlyReady { original } => {
+                self.original = original;
+                self.translation = None;
+                self.phase = PanelPhase::Idle;
                 self.error = None;
                 self.failed_stage = None;
             }
@@ -205,6 +214,22 @@ impl PanelJob {
             plan: RerunPlan::TranslateOnly,
             image,
             original: Some(original),
+            ocr_engine,
+            translate_engine,
+            target_lang,
+        }
+    }
+
+    pub fn ocr_only(
+        image: PathBuf,
+        ocr_engine: String,
+        translate_engine: String,
+        target_lang: String,
+    ) -> Self {
+        Self {
+            plan: RerunPlan::OcrOnly,
+            image,
+            original: None,
             ocr_engine,
             translate_engine,
             target_lang,
@@ -431,6 +456,29 @@ mod tests {
             plan_for_request(&empty, &lang_only),
             RerunPlan::OcrAndTranslate
         );
+    }
+
+    #[test]
+    fn ocr_only_job_finishes_without_translation() {
+        let mut state = PanelViewState::from_model(&model("", None));
+        let job = PanelJob::ocr_only(
+            PathBuf::from("/tmp/x.png"),
+            "rapidocr_py".into(),
+            "google".into(),
+            "zh-CN".into(),
+        );
+        assert_eq!(job.plan, RerunPlan::OcrOnly);
+        state.begin_job(job.plan);
+        assert_eq!(state.phase, PanelPhase::Recognizing);
+        state.apply(PanelUpdate::OcrOnlyReady {
+            original: "hello".into(),
+        });
+        assert_eq!(state.phase, PanelPhase::Idle);
+        assert_eq!(state.original, "hello");
+        assert!(state.translation.is_none());
+        assert!(!state.is_busy());
+        assert!(state.can_copy_original());
+        assert!(!state.can_copy_translation());
     }
 
     struct StubRunner;

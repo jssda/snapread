@@ -4,6 +4,7 @@ members = [
     "crates/snapread-core",
     "crates/snapread-adapters",
     "crates/snapread-panel",
+    "crates/snapread-annotate",
     "crates/snapread-cli",
 ]
 
@@ -22,5 +23,7 @@ clap = { version = "4", features = ["derive"] }
 snapread-core = { path = "crates/snapread-core" }
 snapread-adapters = { path = "crates/snapread-adapters" }
 snapread-panel = { path = "crates/snapread-panel" }
+snapread-annotate = { path = "crates/snapread-annotate" }
 gtk4 = { version = "0.11", features = ["v4_18"] }
 gtk4-layer-shell = "0.8"
+cairo-rs = { version = "0.22", features = ["png"] }

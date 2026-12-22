@@ -107,7 +107,10 @@ impl PanelUiState {
     }
 
     fn apply_update(&mut self, update: PanelUpdate) {
-        let ocr_ready = matches!(update, PanelUpdate::OcrReady { .. });
+        let ocr_ready = matches!(
+            update,
+            PanelUpdate::OcrReady { .. } | PanelUpdate::OcrOnlyReady { .. }
+        );
         let translation_ready = matches!(update, PanelUpdate::TranslationReady { .. });
         self.view.apply(update);
         self.model.original = self.view.original.clone();
@@ -676,6 +679,9 @@ fn run_panel(
                 ),
                 RerunPlan::OcrAndTranslate => {
                     PanelJob::ocr_and_translate(image, ocr_engine, translate_engine, target_lang)
+                }
+                RerunPlan::OcrOnly => {
+                    PanelJob::ocr_only(image, ocr_engine, translate_engine, target_lang)
                 }
             };
             {

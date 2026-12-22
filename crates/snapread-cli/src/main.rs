@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand};
 use snapread_adapters::annotate::{
-    external_command_available, BuiltinAnnotate, ExternalAnnotate, DEFAULT_ANNOTATE_TIMEOUT_MS,
+    external_command_available, ExternalAnnotate, DEFAULT_ANNOTATE_TIMEOUT_MS,
 };
 use snapread_adapters::capture_dms::{DmsCapture, DEFAULT_CAPTURE_TIMEOUT_MS};
 use snapread_adapters::capture_grim::GrimCapture;
@@ -12,20 +12,19 @@ use snapread_adapters::ocr_rapidocr_py::RapidOcrEngine;
 use snapread_adapters::runner::program_exists;
 use snapread_adapters::translate_google::GoogleTranslate;
 use snapread_adapters::translate_llm::LlmTranslate;
+use snapread_annotate::{run_overlay, OverlayAction};
 use snapread_core::config::{
     self, is_supported_target_lang, target_lang_options, Config, PanelBackend, TranslateEngineKind,
 };
 use snapread_core::i18n::{tr, Lang};
 use snapread_core::model::{
-    Capabilities, CaptureMode, CaptureRequest, PanelModel, TranslateRequest,
+    Capabilities, CaptureMode, CaptureOutput, CaptureRequest, PanelModel, TranslateRequest,
 };
 use snapread_core::panel::{
     panel_update_channel, PanelJob, PanelJobRunner, PanelStage, PanelUpdate, PanelUpdateSender,
     PanelWorker, RerunPlan, ThreadPanelWorker,
 };
-use snapread_core::pipeline::{
-    run_capture, run_ocr_translate, run_pipeline, PipelineOutput, PipelineRequest,
-};
+use snapread_core::pipeline::{run_capture, run_ocr_translate, PipelineOutput};
 use snapread_core::resolve::{
     resolve_annotate, resolve_capture, resolve_ocr, resolve_translate, AnnotateChoice,
     CaptureAvailability, CaptureKind, OcrChoice, TranslateChoice,
@@ -171,7 +170,7 @@ fn run(cli: Cli) -> ExitCode {
         Command::Capture(args) => cmd_capture(args, &config, lang, no_panel),
         Command::Ocr(args) => cmd_ocr(args, &config),
         Command::Translate(args) => cmd_translate(args, &config),
-        Command::Annotate(args) => cmd_annotate(args, &config),
+        Command::Annotate(args) => cmd_annotate(args, &config, lang),
         Command::Doctor => Ok(cmd_doctor(&config, lang)),
         Command::Config(ConfigArgs { action }) => match action {
             ConfigAction::Path => unreachable!("config path 已提前处理"),
@@ -351,27 +350,8 @@ struct CliPanelJobRunner {
 
 impl PanelJobRunner for CliPanelJobRunner {
     fn run(&self, job: PanelJob, updates: &PanelUpdateSender) {
-        let Some(translate_choice) = parse_translate_choice(&job.translate_engine) else {
-            updates.send(PanelUpdate::Failed {
-                stage: PanelStage::Translate,
-                error: format!("未知翻译引擎: {}", job.translate_engine),
-            });
-            self.final_failed.store(true, Ordering::SeqCst);
-            return;
-        };
-        if !is_supported_target_lang(&job.target_lang) {
-            updates.send(PanelUpdate::Failed {
-                stage: PanelStage::Translate,
-                error: format!("不支持的目标语言 {}", job.target_lang),
-            });
-            self.final_failed.store(true, Ordering::SeqCst);
-            return;
-        }
         match job.plan {
-            RerunPlan::TranslateOnly => {
-                self.run_translate_only(&job, translate_choice, updates);
-            }
-            RerunPlan::OcrAndTranslate => {
+            RerunPlan::OcrOnly => {
                 let Some(ocr_choice) = parse_ocr_choice(&job.ocr_engine) else {
                     updates.send(PanelUpdate::Failed {
                         stage: PanelStage::Ocr,
@@ -380,13 +360,70 @@ impl PanelJobRunner for CliPanelJobRunner {
                     self.final_failed.store(true, Ordering::SeqCst);
                     return;
                 };
-                self.run_ocr_and_translate(&job, ocr_choice, translate_choice, updates);
+                self.run_ocr_only(&job, ocr_choice, updates);
+            }
+            RerunPlan::TranslateOnly | RerunPlan::OcrAndTranslate => {
+                let Some(translate_choice) = parse_translate_choice(&job.translate_engine) else {
+                    updates.send(PanelUpdate::Failed {
+                        stage: PanelStage::Translate,
+                        error: format!("未知翻译引擎: {}", job.translate_engine),
+                    });
+                    self.final_failed.store(true, Ordering::SeqCst);
+                    return;
+                };
+                if !is_supported_target_lang(&job.target_lang) {
+                    updates.send(PanelUpdate::Failed {
+                        stage: PanelStage::Translate,
+                        error: format!("不支持的目标语言 {}", job.target_lang),
+                    });
+                    self.final_failed.store(true, Ordering::SeqCst);
+                    return;
+                }
+                match job.plan {
+                    RerunPlan::TranslateOnly => {
+                        self.run_translate_only(&job, translate_choice, updates);
+                    }
+                    RerunPlan::OcrAndTranslate => {
+                        let Some(ocr_choice) = parse_ocr_choice(&job.ocr_engine) else {
+                            updates.send(PanelUpdate::Failed {
+                                stage: PanelStage::Ocr,
+                                error: format!("未知 OCR 引擎: {}", job.ocr_engine),
+                            });
+                            self.final_failed.store(true, Ordering::SeqCst);
+                            return;
+                        };
+                        self.run_ocr_and_translate(&job, ocr_choice, translate_choice, updates);
+                    }
+                    RerunPlan::OcrOnly => unreachable!("OcrOnly 已在外层分支处理"),
+                }
             }
         }
     }
 }
 
 impl CliPanelJobRunner {
+    fn run_ocr_only(&self, job: &PanelJob, ocr_choice: OcrChoice, updates: &PanelUpdateSender) {
+        updates.send(PanelUpdate::Started {
+            stage: PanelStage::Ocr,
+        });
+        let ocr = build_ocr_engine_for(&self.config, ocr_choice);
+        match ocr.recognize(&job.image) {
+            Ok(result) => {
+                updates.send(PanelUpdate::OcrOnlyReady {
+                    original: result.text,
+                });
+                self.final_failed.store(false, Ordering::SeqCst);
+            }
+            Err(err) => {
+                updates.send(PanelUpdate::Failed {
+                    stage: PanelStage::Ocr,
+                    error: err.message(),
+                });
+                self.final_failed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     fn run_translate_only(
         &self,
         job: &PanelJob,
@@ -552,6 +589,50 @@ fn print_capture_output(output: &PipelineOutput, json: bool, lang: Lang) -> Resu
     Ok(())
 }
 
+fn run_builtin_capture(
+    capture: &dyn CaptureBackend,
+    out_dir: &Path,
+    filename: &str,
+    lang: Lang,
+) -> Result<(CaptureOutput, OverlayAction)> {
+    let stamp = now_millis();
+    std::fs::create_dir_all(out_dir).map_err(|err| {
+        SnapreadError::io(format!("创建截图目录失败: {}", out_dir.display()), err)
+    })?;
+    let temp_dir = out_dir.join(format!(".snapread-overlay-{stamp}-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).map_err(|err| {
+        SnapreadError::io(format!("创建临时目录失败: {}", temp_dir.display()), err)
+    })?;
+    let request = CaptureRequest {
+        mode: CaptureMode::Full,
+        dir: temp_dir.clone(),
+        filename: "full.png".into(),
+        annotate: false,
+    };
+    let full = match capture.capture(&request) {
+        Ok(output) => output,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(err);
+        }
+    };
+    let output_path = out_dir.join(filename);
+    let action_path = temp_dir.join("action.txt");
+    let result = run_overlay(&full.path, &output_path, &action_path, lang.code());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    let action = result?;
+    match action {
+        OverlayAction::Canceled => Err(SnapreadError::Canceled("标注覆盖层已取消".into())),
+        _ => Ok((
+            CaptureOutput {
+                path: output_path,
+                annotated: true,
+            },
+            action,
+        )),
+    }
+}
+
 fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -> Result<ExitCode> {
     let mode = CaptureMode::parse(&args.mode)?;
     let target_lang = args
@@ -587,30 +668,29 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         && selected_caps.host_annotate
         && matches!(mode, CaptureMode::Region | CaptureMode::Draw);
     let external_available = external_command_available(&config.annotate.external_command);
-    let annotate_choice = resolve_annotate(
+    let mut annotate_choice = resolve_annotate(
         config.annotate.backend,
         &config.annotate.order,
         host_available,
         external_available,
     )?;
+    // builtin 覆盖层只用于交互式 region/draw, 其他模式保持非交互抓图。
+    if annotate_choice == AnnotateChoice::Builtin
+        && !matches!(mode, CaptureMode::Region | CaptureMode::Draw)
+    {
+        annotate_choice = AnnotateChoice::None;
+    }
     let annotate_backend: Option<Box<dyn AnnotateBackend>> = match annotate_choice {
-        AnnotateChoice::Host => None,
+        AnnotateChoice::Host | AnnotateChoice::Builtin => None,
         AnnotateChoice::External => Some(Box::new(ExternalAnnotate::new(
             config.annotate.external_command.clone(),
             DEFAULT_ANNOTATE_TIMEOUT_MS,
         ))),
-        AnnotateChoice::Builtin => Some(Box::new(BuiltinAnnotate)),
         AnnotateChoice::None => None,
     };
 
     let out_dir = args.out_dir.unwrap_or_else(default_capture_dir);
     let filename = format!("capture-{}.png", now_millis());
-    let capture_request = CaptureRequest {
-        mode,
-        dir: out_dir,
-        filename,
-        annotate: matches!(annotate_choice, AnnotateChoice::Host),
-    };
 
     let use_panel = !(args.json || no_panel);
     let resolved_panel = if use_panel {
@@ -622,17 +702,42 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         None
     };
 
-    if resolved_panel.is_some() {
+    let (ocr_choice, ocr_engine, translate_choice) = if resolved_panel.is_some() {
         let ocr_choice = resolve_ocr_choice(config)?;
         let translate_choice = resolve_translate(
             config.translate.engine,
             matches!(ocr_choice, OcrChoice::Llm),
         );
+        (ocr_choice, None, translate_choice)
+    } else {
+        let (engine, ocr_choice) = build_ocr_engine(config)?;
+        let translate_choice = resolve_translate(
+            config.translate.engine,
+            matches!(ocr_choice, OcrChoice::Llm),
+        );
+        (ocr_choice, Some(engine), translate_choice)
+    };
+
+    let pipeline_started = std::time::Instant::now();
+    let (capture, action) = if annotate_choice == AnnotateChoice::Builtin {
+        run_builtin_capture(capture_backend.as_ref(), &out_dir, &filename, lang)?
+    } else {
+        let capture_request = CaptureRequest {
+            mode,
+            dir: out_dir,
+            filename,
+            annotate: matches!(annotate_choice, AnnotateChoice::Host),
+        };
         let capture = run_capture(
             capture_backend.as_ref(),
             capture_request,
             annotate_backend.as_deref(),
         )?;
+        (capture, OverlayAction::OcrAndTranslate)
+    };
+    let should_translate = action.should_translate();
+
+    if resolved_panel.is_some() {
         let model = build_panel_model(
             String::new(),
             None,
@@ -649,12 +754,22 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         });
         let (update_tx, update_rx) = panel_update_channel();
         let worker: Arc<dyn PanelWorker> = Arc::new(ThreadPanelWorker::new(runner, update_tx));
-        worker.start(PanelJob::ocr_and_translate(
-            capture.path.clone(),
-            ocr_choice.as_str().to_string(),
-            translate_choice.as_str().to_string(),
-            target_lang.clone(),
-        ));
+        let job = if should_translate {
+            PanelJob::ocr_and_translate(
+                capture.path.clone(),
+                ocr_choice.as_str().to_string(),
+                translate_choice.as_str().to_string(),
+                target_lang.clone(),
+            )
+        } else {
+            PanelJob::ocr_only(
+                capture.path.clone(),
+                ocr_choice.as_str().to_string(),
+                translate_choice.as_str().to_string(),
+                target_lang.clone(),
+            )
+        };
+        worker.start(job);
         let panel = GtkPanel::new(&config.panel, lang);
         let panel_result = panel.show_live(&model, &capture.path, update_rx, worker);
         match panel_result {
@@ -670,13 +785,18 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
                 let started = std::time::Instant::now();
                 let ocr_engine = build_ocr_engine_for(config, ocr_choice);
                 let translator = build_translate_engine(config, translate_choice);
-                let combined = config.translate.engine == TranslateEngineKind::Inherit
+                let combined = should_translate
+                    && config.translate.engine == TranslateEngineKind::Inherit
                     && matches!(ocr_choice, OcrChoice::Llm)
                     && matches!(translate_choice, TranslateChoice::Llm);
                 let out = run_ocr_translate(
                     &capture.path,
                     ocr_engine.as_ref(),
-                    Some(translator.as_ref()),
+                    if should_translate {
+                        Some(translator.as_ref())
+                    } else {
+                        None
+                    },
                     combined,
                     &target_lang,
                 )?;
@@ -698,24 +818,33 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         }
     }
 
-    let (ocr_engine, ocr_choice) = build_ocr_engine(config)?;
-    let translate_choice = resolve_translate(
-        config.translate.engine,
-        matches!(ocr_choice, OcrChoice::Llm),
-    );
+    let ocr_engine = match ocr_engine {
+        Some(engine) => engine,
+        None => build_ocr_engine_for(config, ocr_choice),
+    };
     let translator = build_translate_engine(config, translate_choice);
-    let combined_translate = config.translate.engine == TranslateEngineKind::Inherit
+    let combined_translate = should_translate
+        && config.translate.engine == TranslateEngineKind::Inherit
         && matches!(ocr_choice, OcrChoice::Llm);
 
-    let output = run_pipeline(&PipelineRequest {
-        capture: capture_backend.as_ref(),
-        capture_request,
-        annotate: annotate_backend.as_deref(),
-        ocr: ocr_engine.as_ref(),
-        translate: Some(translator.as_ref()),
+    let out = run_ocr_translate(
+        &capture.path,
+        ocr_engine.as_ref(),
+        if should_translate {
+            Some(translator.as_ref())
+        } else {
+            None
+        },
         combined_translate,
-        target_lang: target_lang.clone(),
-    })?;
+        &target_lang,
+    )?;
+    let output = PipelineOutput {
+        capture,
+        ocr: out.ocr,
+        translation: out.translation,
+        translation_error: out.translation_error,
+        total_ms: pipeline_started.elapsed().as_millis() as u64,
+    };
 
     print_capture_output(&output, args.json, lang)?;
 
@@ -796,7 +925,7 @@ fn copy_file(input: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_annotate(args: AnnotateArgs, config: &Config) -> Result<ExitCode> {
+fn cmd_annotate(args: AnnotateArgs, config: &Config, lang: Lang) -> Result<ExitCode> {
     let external_available = external_command_available(&config.annotate.external_command);
     let choice = resolve_annotate(
         config.annotate.backend,
@@ -819,9 +948,33 @@ fn cmd_annotate(args: AnnotateArgs, config: &Config) -> Result<ExitCode> {
             println!("{}", result.display());
         }
         AnnotateChoice::Builtin => {
-            let backend = BuiltinAnnotate;
-            let result = backend.annotate(&args.input)?;
-            println!("{}", result.display());
+            if !args.input.is_file() {
+                return Err(SnapreadError::Config(format!(
+                    "输入图片不存在: {}",
+                    args.input.display()
+                )));
+            }
+            let stamp = now_millis();
+            let parent = args
+                .output
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let temp_dir =
+                parent.join(format!(".snapread-annotate-{stamp}-{}", std::process::id()));
+            std::fs::create_dir_all(&temp_dir).map_err(|err| {
+                SnapreadError::io(format!("创建临时目录失败: {}", temp_dir.display()), err)
+            })?;
+            let action_file = temp_dir.join("action.txt");
+            let result = run_overlay(&args.input, &args.output, &action_file, lang.code());
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            match result? {
+                OverlayAction::Canceled => {
+                    return Err(SnapreadError::Canceled("标注覆盖层已取消".into()));
+                }
+                _ => println!("{}", args.output.display()),
+            }
         }
         AnnotateChoice::Host => {
             return Err(SnapreadError::Unavailable(
@@ -1174,7 +1327,34 @@ mod tests {
             }
         ));
         assert!(final_failed.load(Ordering::SeqCst));
+
+        final_failed.store(false, Ordering::SeqCst);
+        runner.run(
+            PanelJob::ocr_only(
+                PathBuf::from("/tmp/snapread-test.png"),
+                "bogus".into(),
+                "google".into(),
+                "zh-CN".into(),
+            ),
+            &sender,
+        );
+        let update = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            update,
+            PanelUpdate::Failed {
+                stage: PanelStage::Ocr,
+                error: "未知 OCR 引擎: bogus".into(),
+            }
+        );
+        assert!(final_failed.load(Ordering::SeqCst));
         assert_eq!(parse_ocr_choice("bogus"), None);
         assert_eq!(parse_translate_choice("bogus"), None);
+    }
+
+    #[test]
+    fn overlay_action_decides_translation() {
+        assert!(!OverlayAction::OcrOnly.should_translate());
+        assert!(OverlayAction::OcrAndTranslate.should_translate());
+        assert!(!OverlayAction::Canceled.should_translate());
     }
 }

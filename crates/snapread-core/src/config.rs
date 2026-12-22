@@ -228,9 +228,9 @@ impl Default for AnnotateConfig {
         Self {
             backend: AnnotateBackendKind::Auto,
             order: vec![
+                AnnotateStep::Builtin,
                 AnnotateStep::Host,
                 AnnotateStep::External,
-                AnnotateStep::Builtin,
             ],
             external_command: "satty --filename {in} --output-filename {out} --fullscreen".into(),
         }
@@ -584,9 +584,9 @@ mod tests {
         assert_eq!(
             cfg.annotate.order,
             vec![
+                AnnotateStep::Builtin,
                 AnnotateStep::Host,
                 AnnotateStep::External,
-                AnnotateStep::Builtin
             ]
         );
         assert_eq!(
