@@ -134,12 +134,12 @@ snapread doctor
 
 默认 RapidOCR 解释器路径为 snapread 自己的 `~/.local/share/snapread/venv/bin/python`。安装脚本会把仓库内的 `python/ocr_helper.py` 安装到 `~/.local/share/snapread/ocr_helper.py`, 并在 venv 不存在时自动创建、安装 `rapidocr` 与 `onnxruntime`; 两个路径分别对应配置项 `ocr.rapidocr_python` 与 `ocr.rapidocr_helper`。
 
-脚本优先使用 `uv`; 没有 `uv` 时回退到 `python3 -m venv`。自动创建失败只会打印手动步骤, 不会让安装失败。`SNAPREAD_SKIP_VENV=1 scripts/install.sh` 可跳过自动创建 (供测试或无网环境使用)。
+脚本优先使用 `uv`; 没有 `uv` 时回退到 `python3 -m venv`。自动创建失败只会打印手动步骤, 不会让安装失败。`SNAPREAD_SKIP_VENV=1 scripts/install.sh` 可跳过自动创建 (供测试或无网环境使用)。 创建时显式指定系统 `python3` (3.13): `uv venv` 默认可能选到更新的 Python (如 3.14), 而 onnxruntime 目前没有对应 wheel。
 
 也可手动创建 venv。使用 `uv`:
 
 ```bash
-uv venv ~/.local/share/snapread/venv
+uv venv --python python3 ~/.local/share/snapread/venv
 uv pip install --python ~/.local/share/snapread/venv/bin/python rapidocr onnxruntime
 ```
 

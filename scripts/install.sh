@@ -27,7 +27,7 @@ mkdir -p "$CONFIG_DIR" "$STATE_DIR"
 
 print_venv_manual_steps() {
   echo "  可手动创建 RapidOCR venv:" >&2
-  echo "    uv venv \"$VENV_DIR\"" >&2
+  echo "    uv venv --python python3 \"$VENV_DIR\"" >&2
   echo "    uv pip install --python \"$VENV_PY\" rapidocr onnxruntime" >&2
   echo "  或使用 python3:" >&2
   echo "    python3 -m venv \"$VENV_DIR\"" >&2
@@ -44,7 +44,7 @@ else
   venv_ok=0
   if command -v uv >/dev/null 2>&1; then
     echo "    使用 uv"
-    if uv venv "$VENV_DIR" && uv pip install --python "$VENV_PY" rapidocr onnxruntime; then
+    if uv venv --python python3 "$VENV_DIR" && uv pip install --python "$VENV_PY" rapidocr onnxruntime; then
       venv_ok=1
     fi
   elif command -v python3 >/dev/null 2>&1; then
