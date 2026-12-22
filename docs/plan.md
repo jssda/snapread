@@ -1,11 +1,11 @@
-# snapread（拾字）方案
+# snapread 方案
 
 Rust 跨平台截图 → 标注 → OCR → 翻译 → 结果面板工具。替代 GNOME 下 `~/project/gradia-capture` 的效果，
 在 Hyprland + DMS 上首先落地，架构上支持 GNOME/KDE/macOS/Windows 适配。
 
 ## 决策记录
 
-- 项目名：`snapread`，中文名「拾字」。二进制 `snapread`。
+- 项目名：`snapread`（不另起中文名）。二进制 `snapread`。
 - OCR 输入：**标注了就用标注后的图，没标注就用原图**（即流水线当前图，`ocr.on_annotated` 概念取消，
   直接对标注阶段输出做 OCR）。
 - 键位：**只改 `Print`**（`Ctrl+Print` / `Alt+Print` 保持 DMS 默认）。
