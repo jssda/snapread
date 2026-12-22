@@ -9,9 +9,25 @@ use std::path::Path;
 pub const CAPTURE_TEMPLATE: &str =
     "dms screenshot {mode} --dir {dir} --filename {name} --no-notify --no-clipboard";
 pub const DEFAULT_CAPTURE_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_FILE_WAIT_MS: u64 = 2_000;
+
+/// 等待输出文件出现（进程退出后文件可能稍晚落盘）。
+pub fn wait_for_output(path: &Path, wait_ms: u64) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if path.exists() {
+            return true;
+        }
+        if started.elapsed().as_millis() as u64 >= wait_ms {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 
 pub struct DmsCapture {
     timeout_ms: u64,
+    file_wait_ms: u64,
     runner: Box<dyn CommandRunner>,
 }
 
@@ -19,12 +35,17 @@ impl DmsCapture {
     pub fn new(timeout_ms: u64) -> Self {
         Self {
             timeout_ms,
+            file_wait_ms: DEFAULT_FILE_WAIT_MS,
             runner: Box::new(RealRunner),
         }
     }
 
     pub fn with_runner(timeout_ms: u64, runner: Box<dyn CommandRunner>) -> Self {
-        Self { timeout_ms, runner }
+        Self {
+            timeout_ms,
+            file_wait_ms: DEFAULT_FILE_WAIT_MS,
+            runner,
+        }
     }
 }
 
@@ -109,7 +130,9 @@ impl CaptureBackend for DmsCapture {
             )));
         }
         let out_path = req.dir.join(&req.filename);
-        if !out_path.exists() {
+        // dms screenshot draw 的进程退出可能比文件落盘早约 10ms，且 Esc 取消也是退出码 0；
+        // 因此成功与否以“短时间内文件出现”为准，而不是退出码。
+        if !wait_for_output(&out_path, self.file_wait_ms) {
             return Err(SnapreadError::Canceled(format!(
                 "dms screenshot 未生成文件（退出码 {:?}）",
                 output.status_code
@@ -235,6 +258,21 @@ mod tests {
         assert!(compositor_supports_dms(None, Some("Mango")));
         assert!(!compositor_supports_dms(None, Some("GNOME")));
         assert!(!compositor_supports_dms(None, None));
+    }
+
+    #[test]
+    fn wait_for_output_waits_for_late_file_and_times_out() {
+        let dir = test_dir("dms-wait");
+        let late = dir.join("late.png");
+        let writer = late.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::write(writer, b"png").unwrap();
+        });
+        assert!(wait_for_output(&late, 1_000));
+        let missing = dir.join("missing.png");
+        assert!(!wait_for_output(&missing, 30));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

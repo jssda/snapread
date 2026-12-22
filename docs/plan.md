@@ -231,7 +231,9 @@ hl.bind("Print", hl.dsp.exec_cmd("snapread capture region"))
   不带 `--json` 时 stdout 只输出文件绝对路径。
 - 失败时（如 Wayland 连接失败）退出码 1 且不生成文件；带 `--json` 时 stdout 为
   `{"status":"error","error":"..."}`，不带时 stderr 输出 `Error: ...`。
-- `dms screenshot region` / `draw` / `scroll` 为交互模式，本轮未运行，取消退出码与 draw 输出路径待人工验证。
+- `dms screenshot draw` 人工实测：成功时退出码 0 且精确写到 `--dir/--filename` 指定路径；**Esc 取消也是退出码 0 且不写文件**；
+  文件落盘比进程退出晚约 10ms，因此适配器在进程退出后轮询等待最多 2s 再判定取消；`draw` 传 `--json` 会直接 rc=1 报错。
+- `dms screenshot region` / `scroll` 为交互模式，本轮未运行，取消退出码待人工验证。
 - 环境：`dms` 在 `/usr/bin/dms`；`grim`、`slurp`、`satty` 未安装；Hyprland 0.55.2；
   DSH shell 默认未导出 `WAYLAND_DISPLAY` 与 `HYPRLAND_INSTANCE_SIGNATURE`，调用 dms 前需确保两者存在。
 

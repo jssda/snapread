@@ -17,7 +17,7 @@ snapread 是一个跨平台截图、标注、OCR、翻译与结果面板工具, 
   - 当前 `snapread capture` 在终端输出原文与译文, 尚未弹出结果面板。
 - M2 面板待做: `panel-gtk-layer` / `panel-gtk-window` 并排结果面板、引擎与语言下拉、重新识别、复制、位置记忆、加载与错误条。`[panel]` 配置项已可解析, 但 M1 尚未实现面板显示。
 - M3 收尾待做: 标注开关完整接入、通知、i18n 收尾、键位与安装流程完善。
-- M4 可选适配器待做: capture-grim/portal/gnome/x11/macos/win、builtin 标注器、macOS/Windows OCR 等。
+- M4 可选适配器待做: capture-gnome/macos/win、builtin 标注器、macOS/Windows OCR 等 (capture-grim/portal/x11 已在 M1b 实现)。
 
 ## 架构简述
 
@@ -169,10 +169,10 @@ hl.permission("/usr/bin/grim", "screencopy", "allow")
 | 类别 | 适配器 | 平台/条件 | 状态 | 说明 |
 |---|---|---|---|---|
 | capture | `dms` | Hyprland + DMS | M1 已实现 | `dms screenshot`, 支持宿主标注 `draw` |
-| capture | `grim` | wlroots 且 PATH 有 `grim` + `slurp` | M4 | 需配置 Hyprland screencopy 权限 |
-| capture | `portal` | `org.freedesktop.portal.Screenshot` 可用 | M4 | D-Bus 截图 |
+| capture | `grim` | wlroots 且 PATH 有 `grim` + `slurp` | M1b 已实现 | 需配置 Hyprland screencopy 权限 |
+| capture | `portal` | `org.freedesktop.portal.Screenshot` 可用 | M1b 已实现 | gdbus 调用，未经真实弹窗验证 |
 | capture | `gnome` | GNOME | M4 | `org.gnome.Shell.Screenshot` |
-| capture | `x11` | X11 且有 `maim`/`scrot` | M4 | 非 Wayland 桌面 |
+| capture | `x11` | X11 且有 `maim`/`scrot` | M1b 已实现 | 非 Wayland 桌面 |
 | capture | `macos` | macOS | M4 | `screencapture -i -W` |
 | capture | `win` | Windows | M4 | `explorer ms-screenclip:` 等 |
 | ocr | `rapidocr_py` | 有 Python 的平台 (Linux 默认) | M1 已实现 | 调用 venv 中的 `ocr_helper.py` |
