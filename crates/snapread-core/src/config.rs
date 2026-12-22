@@ -680,6 +680,26 @@ api_key_env = "K"
     }
 
     #[test]
+    fn capture_backend_kind_parses_all_plan_values() {
+        let cases = [
+            ("auto", CaptureBackendKind::Auto),
+            ("dms", CaptureBackendKind::Dms),
+            ("grim", CaptureBackendKind::Grim),
+            ("portal", CaptureBackendKind::Portal),
+            ("gnome", CaptureBackendKind::Gnome),
+            ("macos", CaptureBackendKind::Macos),
+            ("win", CaptureBackendKind::Win),
+            ("x11", CaptureBackendKind::X11),
+        ];
+        for (text, kind) in cases {
+            let input = format!("[capture]\nbackend = \"{text}\"\n");
+            let cfg = Config::from_toml_str(&input).unwrap();
+            assert_eq!(cfg.capture.backend, kind);
+            assert_eq!(kind.as_str(), text);
+        }
+    }
+
+    #[test]
     fn missing_file_returns_defaults() {
         let path = std::path::Path::new("/nonexistent/snapread/config.toml");
         let cfg = load_from_path(path).unwrap();

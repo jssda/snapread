@@ -3,6 +3,9 @@ use snapread_adapters::annotate::{
     external_command_available, BuiltinAnnotate, ExternalAnnotate, DEFAULT_ANNOTATE_TIMEOUT_MS,
 };
 use snapread_adapters::capture_dms::{DmsCapture, DEFAULT_CAPTURE_TIMEOUT_MS};
+use snapread_adapters::capture_grim::GrimCapture;
+use snapread_adapters::capture_portal::PortalCapture;
+use snapread_adapters::capture_x11::X11Capture;
 use snapread_adapters::http::api_key_env_present;
 use snapread_adapters::ocr_llm::LlmOcrEngine;
 use snapread_adapters::ocr_rapidocr_py::RapidOcrEngine;
@@ -11,11 +14,11 @@ use snapread_adapters::translate_google::GoogleTranslate;
 use snapread_adapters::translate_llm::LlmTranslate;
 use snapread_core::config::{self, is_supported_target_lang, Config, TranslateEngineKind};
 use snapread_core::i18n::{tr, Lang};
-use snapread_core::model::{CaptureMode, CaptureRequest, TranslateRequest};
+use snapread_core::model::{Capabilities, CaptureMode, CaptureRequest, TranslateRequest};
 use snapread_core::pipeline::{run_pipeline, PipelineRequest};
 use snapread_core::resolve::{
-    resolve_annotate, resolve_capture, resolve_ocr, resolve_translate, AnnotateChoice, CaptureKind,
-    OcrChoice, TranslateChoice,
+    resolve_annotate, resolve_capture, resolve_ocr, resolve_translate, AnnotateChoice,
+    CaptureAvailability, CaptureKind, OcrChoice, TranslateChoice,
 };
 use snapread_core::traits::{AnnotateBackend, CaptureBackend, OcrEngine, TranslateEngine};
 use snapread_core::{ExitCode, Result, SnapreadError};
@@ -215,6 +218,33 @@ fn build_translate_engine(config: &Config, choice: TranslateChoice) -> Box<dyn T
     }
 }
 
+struct CaptureProbes {
+    dms: Capabilities,
+    portal: Capabilities,
+    grim: Capabilities,
+    x11: Capabilities,
+}
+
+impl CaptureProbes {
+    fn availability(&self) -> CaptureAvailability {
+        CaptureAvailability {
+            dms: self.dms.available,
+            portal: self.portal.available,
+            grim: self.grim.available,
+            x11: self.x11.available,
+        }
+    }
+
+    fn caps_for(&self, kind: CaptureKind) -> Capabilities {
+        match kind {
+            CaptureKind::Dms => self.dms,
+            CaptureKind::Portal => self.portal,
+            CaptureKind::Grim => self.grim,
+            CaptureKind::X11 => self.x11,
+        }
+    }
+}
+
 fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang) -> Result<ExitCode> {
     let mode = CaptureMode::parse(&args.mode)?;
     let target_lang = args
@@ -227,15 +257,27 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang) -> Result<ExitCod
         )));
     }
 
-    let capture_backend = DmsCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
-    let caps = capture_backend.probe();
-    let capture_kind = resolve_capture(config.capture.backend, caps.available)?;
-    match capture_kind {
-        CaptureKind::Dms => {}
-    }
+    let dms_backend = DmsCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let portal_backend = PortalCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let grim_backend = GrimCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let x11_backend = X11Capture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let probes = CaptureProbes {
+        dms: dms_backend.probe(),
+        portal: portal_backend.probe(),
+        grim: grim_backend.probe(),
+        x11: x11_backend.probe(),
+    };
+    let capture_kind = resolve_capture(config.capture.backend, probes.availability())?;
+    let selected_caps = probes.caps_for(capture_kind);
+    let capture_backend: Box<dyn CaptureBackend> = match capture_kind {
+        CaptureKind::Dms => Box::new(dms_backend),
+        CaptureKind::Portal => Box::new(portal_backend),
+        CaptureKind::Grim => Box::new(grim_backend),
+        CaptureKind::X11 => Box::new(x11_backend),
+    };
 
-    let host_available = caps.available
-        && caps.host_annotate
+    let host_available = selected_caps.available
+        && selected_caps.host_annotate
         && matches!(mode, CaptureMode::Region | CaptureMode::Draw);
     let external_available = external_command_available(&config.annotate.external_command);
     let annotate_choice = resolve_annotate(
@@ -273,7 +315,7 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang) -> Result<ExitCod
         && matches!(ocr_choice, OcrChoice::Llm);
 
     let output = run_pipeline(&PipelineRequest {
-        capture: &capture_backend,
+        capture: capture_backend.as_ref(),
         capture_request,
         annotate: annotate_backend.as_deref(),
         ocr: ocr_engine.as_ref(),
@@ -460,6 +502,21 @@ fn print_dep(lang: Lang, name: &str, path: Option<&PathBuf>) {
     }
 }
 
+fn print_candidate(lang: Lang, name: &str, caps: &Capabilities) {
+    let status = tr(
+        lang,
+        if caps.available {
+            "doctor.candidate_available"
+        } else {
+            "doctor.candidate_unavailable"
+        },
+    );
+    println!(
+        "  {name}: {status} (region={}, window={}, full={}, scroll={}, host_annotate={})",
+        caps.region, caps.window, caps.full, caps.scroll, caps.host_annotate
+    );
+}
+
 fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
     println!("{} ({})", tr(lang, "doctor.title"), lang.code());
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "<unset>".into());
@@ -485,6 +542,10 @@ fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
     let dms_path = program_exists("dms");
     let grim_path = program_exists("grim");
     let slurp_path = program_exists("slurp");
+    let hyprctl_path = program_exists("hyprctl");
+    let maim_path = program_exists("maim");
+    let scrot_path = program_exists("scrot");
+    let gdbus_path = program_exists("gdbus");
     let rapid = RapidOcrEngine::new(&config.ocr);
     let python_path = rapid.python_path().to_path_buf();
     let helper_path = rapid.helper_path().to_path_buf();
@@ -493,10 +554,24 @@ fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
     let external_available = external_command_available(&config.annotate.external_command);
 
     let dms_capture = DmsCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
-    let caps = dms_capture.probe();
+    let portal_capture = PortalCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let grim_capture = GrimCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let x11_capture = X11Capture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
+    let probes = CaptureProbes {
+        dms: dms_capture.probe(),
+        portal: portal_capture.probe(),
+        grim: grim_capture.probe(),
+        x11: x11_capture.probe(),
+    };
 
-    let capture_result = resolve_capture(config.capture.backend, caps.available);
-    let host_available = caps.available && caps.host_annotate;
+    let capture_result = resolve_capture(config.capture.backend, probes.availability());
+    let host_available = match &capture_result {
+        Ok(kind) => {
+            let caps = probes.caps_for(*kind);
+            caps.available && caps.host_annotate
+        }
+        Err(_) => false,
+    };
     let annotate_result = resolve_annotate(
         config.annotate.backend,
         &config.annotate.order,
@@ -512,9 +587,14 @@ fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
     let ocr_is_llm = matches!(ocr_result, Ok(OcrChoice::Llm));
     let translate_choice = resolve_translate(config.translate.engine, ocr_is_llm);
 
+    println!("{}:", tr(lang, "doctor.capture_candidates"));
+    print_candidate(lang, "dms", &probes.dms);
+    print_candidate(lang, "portal", &probes.portal);
+    print_candidate(lang, "grim", &probes.grim);
+    print_candidate(lang, "x11", &probes.x11);
     print_resolution(
         lang,
-        "doctor.capture",
+        "doctor.capture_selected",
         capture_result.as_ref().map(|v| v.as_str()),
     );
     print_resolution(
@@ -534,6 +614,10 @@ fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
     print_dep(lang, "dms", dms_path.as_ref());
     print_dep(lang, "grim", grim_path.as_ref());
     print_dep(lang, "slurp", slurp_path.as_ref());
+    print_dep(lang, "hyprctl", hyprctl_path.as_ref());
+    print_dep(lang, "maim", maim_path.as_ref());
+    print_dep(lang, "scrot", scrot_path.as_ref());
+    print_dep(lang, "gdbus", gdbus_path.as_ref());
     println!(
         "  rapidocr python: {} ({})",
         python_path.display(),
