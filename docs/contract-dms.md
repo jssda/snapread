@@ -98,9 +98,9 @@ WAYLAND_DISPLAY=wayland-1 HYPRLAND_INSTANCE_SIGNATURE=<sig> \
 | `XDG_CURRENT_DESKTOP` | `Hyprland` |
 | `XDG_SESSION_TYPE` | `wayland` |
 | `XDG_RUNTIME_DIR` | `/run/user/1000`（含 `wayland-1`） |
-| RapidOCR venv | `/home/jssd/.local/share/gradia-capture/venv/bin/python` 存在，`rapidocr` 可导入（Python 3.13.5） |
+| RapidOCR venv | `~/.local/share/gradia-capture/venv/bin/python` 存在，`rapidocr` 可导入（Python 3.13.5） |
 | 默认 `ocr_helper.py` 安装位置 | `~/.local/share/snapread/ocr_helper.py` 当前不存在（仓库内提供 `python/ocr_helper.py`） |
-| 测试图 | `/home/jssd/project/gradia-capture/docs/screenshots/result-panel-ocr.png` 存在 |
+| 测试图 | `~/project/gradia-capture/docs/screenshots/result-panel-ocr.png` 存在 |
 
 ## 5. 待人工验证
 

@@ -18,7 +18,7 @@
 snapread doctor (zh_CN)
 XDG_CURRENT_DESKTOP: Hyprland
 HYPRLAND_INSTANCE_SIGNATURE: <unset>
-配置文件: /home/jssd/.config/snapread/config.toml (不存在（使用默认值）)
+配置文件: ~/.config/snapread/config.toml (不存在（使用默认值）)
 capture 后端: dms
 annotate 后端: host
 ocr 后端: rapidocr_py
@@ -27,8 +27,8 @@ translate 后端: google (configured=inherit)
   dms: 存在 (/usr/bin/dms)
   grim: 缺失
   slurp: 缺失
-  rapidocr python: /home/jssd/.local/share/gradia-capture/venv/bin/python (存在)
-  ocr_helper: /home/jssd/.local/share/snapread/ocr_helper.py (缺失)
+  rapidocr python: ~/.local/share/gradia-capture/venv/bin/python (存在)
+  ocr_helper: ~/.local/share/snapread/ocr_helper.py (缺失)
   annotate external command: 缺失
 ```
 
@@ -37,9 +37,9 @@ translate 后端: google (configured=inherit)
 
 ## 真实 OCR
 
-测试图：`/home/jssd/project/gradia-capture/docs/screenshots/result-panel-ocr.png`。
+测试图：`~/project/gradia-capture/docs/screenshots/result-panel-ocr.png`。
 通过 `XDG_CONFIG_HOME` 指向工作树内临时配置，将 `ocr.rapidocr_helper` 指向仓库 `python/ocr_helper.py`；
-RapidOCR venv `/home/jssd/.local/share/gradia-capture/venv/bin/python` 存在。
+RapidOCR venv `~/.local/share/gradia-capture/venv/bin/python` 存在。
 
 `snapread ocr --json <img>`：退出码 0，`ok=true`，`engine=rapidocr`，识别到 17 行。
 前两行文字：
