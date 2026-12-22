@@ -71,9 +71,10 @@ scripts/install.sh
 - 二进制: `$PREFIX/.local/bin/snapread` (权限 755)
 - OCR helper: `$PREFIX/.local/share/snapread/ocr_helper.py` (权限 644)
 - 创建配置目录 `$PREFIX/.config/snapread` 与状态目录 `$PREFIX/.local/state/snapread`
-- 检查 `~/.local/share/gradia-capture/venv/bin/python` 是否存在; 不存在时打印提示但不视为安装失败
+- RapidOCR venv: `$PREFIX/.local/share/snapread/venv`; 不存在时自动创建 (优先 `uv`, 无 `uv` 时回退 `python3 -m venv`), 失败只打印手动步骤, 不视为安装失败
+- 设置 `SNAPREAD_SKIP_VENV=1` 可跳过 venv 自动创建 (供测试或无网环境使用), 脚本会打印跳过提示
 
-可通过 `PREFIX=/some/prefix scripts/install.sh` 覆盖安装前缀。确保 `~/.local/bin` 在 `PATH` 中。
+可通过 `PREFIX=/some/prefix scripts/install.sh` 覆盖安装前缀; 使用自定义 `PREFIX` 时需相应调整配置中的 `ocr.rapidocr_python` 路径。确保 `~/.local/bin` 在 `PATH` 中。
 
 如需使用示例配置:
 
@@ -131,19 +132,28 @@ snapread doctor
 
 ## OCR helper 与 venv
 
-默认 RapidOCR 解释器路径为 `~/.local/share/gradia-capture/venv/bin/python`, 可复用 gradia-capture 的 venv。安装脚本会把仓库内的 `python/ocr_helper.py` 安装到 `~/.local/share/snapread/ocr_helper.py`; 两个路径分别对应配置项 `ocr.rapidocr_python` 与 `ocr.rapidocr_helper`。
+默认 RapidOCR 解释器路径为 snapread 自己的 `~/.local/share/snapread/venv/bin/python`。安装脚本会把仓库内的 `python/ocr_helper.py` 安装到 `~/.local/share/snapread/ocr_helper.py`, 并在 venv 不存在时自动创建、安装 `rapidocr` 与 `onnxruntime`; 两个路径分别对应配置项 `ocr.rapidocr_python` 与 `ocr.rapidocr_helper`。
 
-若 venv 不存在, 可用 `uv` 创建并安装 `rapidocr`:
+脚本优先使用 `uv`; 没有 `uv` 时回退到 `python3 -m venv`。自动创建失败只会打印手动步骤, 不会让安装失败。`SNAPREAD_SKIP_VENV=1 scripts/install.sh` 可跳过自动创建 (供测试或无网环境使用)。
+
+也可手动创建 venv。使用 `uv`:
 
 ```bash
-uv venv ~/.local/share/gradia-capture/venv
-uv pip install --python ~/.local/share/gradia-capture/venv/bin/python rapidocr onnxruntime
+uv venv ~/.local/share/snapread/venv
+uv pip install --python ~/.local/share/snapread/venv/bin/python rapidocr onnxruntime
+```
+
+或使用 `python3 -m venv`:
+
+```bash
+python3 -m venv ~/.local/share/snapread/venv
+~/.local/share/snapread/venv/bin/pip install rapidocr onnxruntime
 ```
 
 验证:
 
 ```bash
-~/.local/share/gradia-capture/venv/bin/python -c "import rapidocr"
+~/.local/share/snapread/venv/bin/python -c "import rapidocr"
 snapread doctor
 ```
 

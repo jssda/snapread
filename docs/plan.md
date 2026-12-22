@@ -133,7 +133,7 @@ wlroots 用 gtk4-layer-shell，GNOME 用普通全屏窗；形状模型 `enum Sha
 
 | 引擎 | 说明 | 平台 |
 |---|---|---|
-| `rapidocr_py`（Linux 默认） | 子进程 `~/.local/share/gradia-capture/venv/bin/python ocr_helper.py --json <img>` | 有 Python 的平台 |
+| `rapidocr_py`（Linux 默认） | 子进程 `~/.local/share/snapread/venv/bin/python ocr_helper.py --json <img>`（venv 由 `scripts/install.sh` 自动创建） | 有 Python 的平台 |
 | `llm` | OpenAI 兼容 vision，HTTP | 全平台 |
 | `vision_macos` | Vision `VNRecognizeTextRequest` | macOS（M4） |
 | `winrt` | Windows.Media.Ocr | Windows（M4） |
@@ -175,7 +175,7 @@ external_command = "satty --filename {in} --output-filename {out} --fullscreen"
 
 [ocr]
 engine = "rapidocr_py"
-rapidocr_python = "~/.local/share/gradia-capture/venv/bin/python"
+rapidocr_python = "~/.local/share/snapread/venv/bin/python"
 rapidocr_helper = "~/.local/share/snapread/ocr_helper.py"
 lang = "ch"
 timeout_ms = 20000
@@ -256,6 +256,6 @@ hl.bind("Print", hl.dsp.exec_cmd("snapread capture region"))
 | DMS 改 `dms screenshot` 参数 | 配置换 capture-grim |
 | DMS 重写 `binds.lua` | 键位只写 `custom.lua` |
 | Hyprland screencopy 权限 | 优先 dms screenshot；grim 加 `hl.permission` |
-| Python venv 丢失 | `python/ocr_helper.py` 自带；README 给建 venv 命令；M4 Rust OCR |
+| Python venv 丢失 | `scripts/install.sh` 自动创建；README 给手动建 venv 命令；M4 Rust OCR |
 | GNOME 无 layer-shell | panel-gtk-window |
 | 许可 | 不抄 Satty（MPL-2.0）/ DMS 代码 |
