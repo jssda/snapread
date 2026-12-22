@@ -9,16 +9,21 @@ use snapread_adapters::ocr_rapidocr_py::RapidOcrEngine;
 use snapread_adapters::runner::program_exists;
 use snapread_adapters::translate_google::GoogleTranslate;
 use snapread_adapters::translate_llm::LlmTranslate;
-use snapread_core::config::{self, is_supported_target_lang, Config, TranslateEngineKind};
+use snapread_core::config::{
+    self, is_supported_target_lang, target_lang_options, Config, PanelBackend, TranslateEngineKind,
+};
 use snapread_core::i18n::{tr, Lang};
-use snapread_core::model::{CaptureMode, CaptureRequest, TranslateRequest};
-use snapread_core::pipeline::{run_pipeline, PipelineRequest};
+use snapread_core::model::{
+    CaptureMode, CaptureRequest, PanelModel, PanelOutcome, RerunRequest, TranslateRequest,
+};
+use snapread_core::pipeline::{run_ocr_translate, run_pipeline, PipelineRequest};
 use snapread_core::resolve::{
     resolve_annotate, resolve_capture, resolve_ocr, resolve_translate, AnnotateChoice, CaptureKind,
     OcrChoice, TranslateChoice,
 };
-use snapread_core::traits::{AnnotateBackend, CaptureBackend, OcrEngine, TranslateEngine};
+use snapread_core::traits::{AnnotateBackend, CaptureBackend, OcrEngine, Panel, TranslateEngine};
 use snapread_core::{ExitCode, Result, SnapreadError};
+use snapread_panel::{resolve_backend, GtkPanel, ResolvedPanelBackend};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +35,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
     about = "拾字：截图 -> 标注 -> OCR -> 翻译"
 )]
 struct Cli {
+    /// 不弹出结果面板，按 M1 输出到 stdout
+    #[arg(long, global = true)]
+    no_panel: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -146,9 +154,10 @@ fn run(cli: Cli) -> ExitCode {
         }
     };
     let lang = Lang::detect(&config.general.lang, env_lang.as_deref());
+    let no_panel = cli.no_panel || env_flag("SNAPREAD_NO_PANEL");
 
     let result = match cli.command {
-        Command::Capture(args) => cmd_capture(args, &config, lang),
+        Command::Capture(args) => cmd_capture(args, &config, lang, no_panel),
         Command::Ocr(args) => cmd_ocr(args, &config),
         Command::Translate(args) => cmd_translate(args, &config),
         Command::Annotate(args) => cmd_annotate(args, &config),
@@ -192,6 +201,24 @@ fn llm_configured(config: &snapread_core::config::LlmConfig) -> bool {
         && api_key_env_present(config)
 }
 
+fn env_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn build_ocr_engine_for(config: &Config, choice: OcrChoice) -> Box<dyn OcrEngine> {
+    match choice {
+        OcrChoice::RapidOcrPy => Box::new(RapidOcrEngine::new(&config.ocr)),
+        OcrChoice::Llm => Box::new(LlmOcrEngine::new(config.ocr.llm.clone())),
+    }
+}
+
 fn build_ocr_engine(config: &Config) -> Result<(Box<dyn OcrEngine>, OcrChoice)> {
     let rapid = RapidOcrEngine::new(&config.ocr);
     let rapid_available = rapid.is_available();
@@ -201,11 +228,7 @@ fn build_ocr_engine(config: &Config) -> Result<(Box<dyn OcrEngine>, OcrChoice)> 
         rapid_available,
         llm_configured(&config.ocr.llm),
     )?;
-    let engine: Box<dyn OcrEngine> = match choice {
-        OcrChoice::RapidOcrPy => Box::new(rapid),
-        OcrChoice::Llm => Box::new(LlmOcrEngine::new(config.ocr.llm.clone())),
-    };
-    Ok((engine, choice))
+    Ok((build_ocr_engine_for(config, choice), choice))
 }
 
 fn build_translate_engine(config: &Config, choice: TranslateChoice) -> Box<dyn TranslateEngine> {
@@ -215,9 +238,167 @@ fn build_translate_engine(config: &Config, choice: TranslateChoice) -> Box<dyn T
     }
 }
 
-fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang) -> Result<ExitCode> {
+fn parse_ocr_choice(value: &str) -> Option<OcrChoice> {
+    match value {
+        "rapidocr_py" => Some(OcrChoice::RapidOcrPy),
+        "llm" => Some(OcrChoice::Llm),
+        _ => None,
+    }
+}
+
+fn parse_translate_choice(value: &str) -> Option<TranslateChoice> {
+    match value {
+        "google" => Some(TranslateChoice::Google),
+        "llm" => Some(TranslateChoice::Llm),
+        _ => None,
+    }
+}
+
+fn available_ocr_engines(current: OcrChoice) -> Vec<String> {
+    let mut engines = vec!["rapidocr_py".to_string(), "llm".to_string()];
+    if !engines.iter().any(|engine| engine == current.as_str()) {
+        engines.push(current.as_str().to_string());
+    }
+    engines
+}
+
+fn available_translate_engines(current: TranslateChoice) -> Vec<String> {
+    let mut engines = vec!["google".to_string(), "llm".to_string()];
+    if !engines.iter().any(|engine| engine == current.as_str()) {
+        engines.push(current.as_str().to_string());
+    }
+    engines
+}
+
+fn build_panel_model(
+    original: String,
+    translation: Option<String>,
+    ocr_engine: &str,
+    translate_engine: &str,
+    target_lang: &str,
+    error: Option<String>,
+    config: &Config,
+) -> PanelModel {
+    PanelModel {
+        original,
+        translation,
+        ocr_engine: ocr_engine.to_string(),
+        translate_engine: translate_engine.to_string(),
+        target_lang: target_lang.to_string(),
+        available_ocr_engines: available_ocr_engines(
+            parse_ocr_choice(ocr_engine).unwrap_or(OcrChoice::RapidOcrPy),
+        ),
+        available_translate_engines: available_translate_engines(
+            parse_translate_choice(translate_engine).unwrap_or(TranslateChoice::Google),
+        ),
+        target_langs: target_lang_options(),
+        error,
+        copy_mode: config.panel.copy_mode,
+    }
+}
+
+fn resolve_panel_for_config(backend: PanelBackend) -> Result<ResolvedPanelBackend> {
+    let env = snapread_panel::PanelEnv::detect();
+    resolve_backend(backend, &env)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_panel_loop(
+    panel: &GtkPanel,
+    model: &mut PanelModel,
+    target_lang: &mut String,
+    ocr_choice: &mut OcrChoice,
+    translate_choice: &mut TranslateChoice,
+    config: &Config,
+    image: &Path,
+    final_failed: &mut bool,
+) -> Result<()> {
+    let mut outcome = panel.show(model)?;
+    loop {
+        match outcome {
+            PanelOutcome::Closed
+            | PanelOutcome::CopiedOriginal
+            | PanelOutcome::CopiedTranslation => return Ok(()),
+            PanelOutcome::Rerun(request) => {
+                let proceed = apply_rerun_request(
+                    &request,
+                    target_lang,
+                    ocr_choice,
+                    translate_choice,
+                    model,
+                    final_failed,
+                );
+                if !proceed {
+                    outcome = panel.show(model)?;
+                    continue;
+                }
+                let ocr = build_ocr_engine_for(config, *ocr_choice);
+                let translator = build_translate_engine(config, *translate_choice);
+                let combined = config.translate.engine == TranslateEngineKind::Inherit
+                    && matches!(*ocr_choice, OcrChoice::Llm)
+                    && matches!(*translate_choice, TranslateChoice::Llm);
+                match run_ocr_translate(
+                    image,
+                    ocr.as_ref(),
+                    Some(translator.as_ref()),
+                    combined,
+                    target_lang,
+                ) {
+                    Ok(output) => {
+                        model.original = output.ocr.text;
+                        model.translation =
+                            output.translation.as_ref().map(|t| t.translation.clone());
+                        model.error = output.translation_error.clone();
+                        *final_failed = output.translation_error.is_some();
+                    }
+                    Err(err) => {
+                        model.error = Some(err.message());
+                        *final_failed = true;
+                    }
+                }
+                model.ocr_engine = ocr_choice.as_str().to_string();
+                model.translate_engine = translate_choice.as_str().to_string();
+                model.target_lang = target_lang.clone();
+                outcome = panel.show(model)?;
+            }
+        }
+    }
+}
+
+fn apply_rerun_request(
+    request: &RerunRequest,
+    target_lang: &mut String,
+    ocr_choice: &mut OcrChoice,
+    translate_choice: &mut TranslateChoice,
+    model: &mut PanelModel,
+    final_failed: &mut bool,
+) -> bool {
+    if let Some(lang) = &request.target_lang {
+        if is_supported_target_lang(lang) {
+            *target_lang = lang.clone();
+        } else {
+            model.error = Some(format!("不支持的目标语言 {lang}"));
+            *final_failed = true;
+            return false;
+        }
+    }
+    if let Some(engine) = &request.ocr_engine {
+        if let Some(choice) = parse_ocr_choice(engine) {
+            *ocr_choice = choice;
+        }
+    }
+    if let Some(engine) = &request.translate_engine {
+        if let Some(choice) = parse_translate_choice(engine) {
+            *translate_choice = choice;
+        }
+    }
+    model.error = None;
+    true
+}
+
+fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -> Result<ExitCode> {
     let mode = CaptureMode::parse(&args.mode)?;
-    let target_lang = args
+    let mut target_lang = args
         .to
         .clone()
         .unwrap_or_else(|| config.translate.target_lang.clone());
@@ -263,8 +444,8 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang) -> Result<ExitCod
         annotate: matches!(annotate_choice, AnnotateChoice::Host),
     };
 
-    let (ocr_engine, ocr_choice) = build_ocr_engine(config)?;
-    let translate_choice = resolve_translate(
+    let (ocr_engine, mut ocr_choice) = build_ocr_engine(config)?;
+    let mut translate_choice = resolve_translate(
         config.translate.engine,
         matches!(ocr_choice, OcrChoice::Llm),
     );
@@ -279,8 +460,58 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang) -> Result<ExitCod
         ocr: ocr_engine.as_ref(),
         translate: Some(translator.as_ref()),
         combined_translate,
-        target_lang,
+        target_lang: target_lang.clone(),
     })?;
+
+    let use_panel = !(args.json || no_panel);
+    let resolved_panel = if use_panel {
+        match resolve_panel_for_config(config.panel.backend)? {
+            ResolvedPanelBackend::None => None,
+            backend => Some(backend),
+        }
+    } else {
+        None
+    };
+
+    if resolved_panel.is_some() {
+        let panel = GtkPanel::new(&config.panel, lang);
+        let mut model = build_panel_model(
+            output.ocr.text.clone(),
+            output
+                .translation
+                .as_ref()
+                .map(|translation| translation.translation.clone()),
+            ocr_choice.as_str(),
+            translate_choice.as_str(),
+            &target_lang,
+            output.translation_error.clone(),
+            config,
+        );
+        let mut final_failed = output.translation_error.is_some();
+        let panel_result = run_panel_loop(
+            &panel,
+            &mut model,
+            &mut target_lang,
+            &mut ocr_choice,
+            &mut translate_choice,
+            config,
+            &output.capture.path,
+            &mut final_failed,
+        );
+        match panel_result {
+            Ok(()) => {
+                return Ok(if final_failed {
+                    ExitCode::Failure
+                } else {
+                    ExitCode::Success
+                });
+            }
+            Err(err) if config.panel.backend == PanelBackend::Auto => {
+                eprintln!("{}: {} (panel fallback)", tr(lang, "error.prefix"), err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 
     if args.json {
         let value = serde_json::json!({
@@ -529,6 +760,21 @@ fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
         translate_choice.as_str(),
         config.translate.engine.as_str()
     );
+    match resolve_panel_for_config(config.panel.backend) {
+        Ok(resolved) => println!(
+            "{}: {} (configured={})",
+            tr(lang, "doctor.panel"),
+            resolved.as_str(),
+            config.panel.backend.as_str()
+        ),
+        Err(err) => println!(
+            "{}: {} ({}) (configured={})",
+            tr(lang, "doctor.panel"),
+            tr(lang, "doctor.unavailable"),
+            err,
+            config.panel.backend.as_str()
+        ),
+    }
 
     println!("{}:", tr(lang, "doctor.deps"));
     print_dep(lang, "dms", dms_path.as_ref());
@@ -613,4 +859,96 @@ fn cmd_selftest(args: SelftestArgs, config: &Config, lang: Lang) -> Result<ExitC
     );
     println!("{}", result.text);
     Ok(ExitCode::Success)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snapread_core::config::CopyMode;
+
+    #[test]
+    fn panel_model_conversion_carries_choices_and_languages() {
+        let config = Config::default();
+        let model = build_panel_model(
+            "hello".into(),
+            Some("你好".into()),
+            "rapidocr_py",
+            "google",
+            "zh-CN",
+            None,
+            &config,
+        );
+        assert_eq!(model.original, "hello");
+        assert_eq!(model.translation.as_deref(), Some("你好"));
+        assert_eq!(model.ocr_engine, "rapidocr_py");
+        assert_eq!(model.translate_engine, "google");
+        assert_eq!(model.target_lang, "zh-CN");
+        assert_eq!(
+            model.available_ocr_engines,
+            vec!["rapidocr_py".to_string(), "llm".to_string()]
+        );
+        assert_eq!(
+            model.available_translate_engines,
+            vec!["google".to_string(), "llm".to_string()]
+        );
+        assert_eq!(model.target_langs.len(), 12);
+        assert_eq!(model.target_langs[0].code, "zh-CN");
+        assert_eq!(model.copy_mode, CopyMode::Both);
+        assert!(model.error.is_none());
+    }
+
+    #[test]
+    fn rerun_request_updates_choices_and_rejects_unknown_lang() {
+        let config = Config::default();
+        let mut model = build_panel_model(
+            "hello".into(),
+            None,
+            "rapidocr_py",
+            "google",
+            "zh-CN",
+            None,
+            &config,
+        );
+        let mut target_lang = "zh-CN".to_string();
+        let mut ocr_choice = OcrChoice::RapidOcrPy;
+        let mut translate_choice = TranslateChoice::Google;
+        let mut final_failed = false;
+
+        let ok = apply_rerun_request(
+            &RerunRequest {
+                ocr_engine: Some("llm".into()),
+                translate_engine: Some("llm".into()),
+                target_lang: Some("ja".into()),
+            },
+            &mut target_lang,
+            &mut ocr_choice,
+            &mut translate_choice,
+            &mut model,
+            &mut final_failed,
+        );
+        assert!(ok);
+        assert_eq!(target_lang, "ja");
+        assert_eq!(ocr_choice, OcrChoice::Llm);
+        assert_eq!(translate_choice, TranslateChoice::Llm);
+        assert!(!final_failed);
+
+        let ok = apply_rerun_request(
+            &RerunRequest {
+                ocr_engine: None,
+                translate_engine: None,
+                target_lang: Some("xx".into()),
+            },
+            &mut target_lang,
+            &mut ocr_choice,
+            &mut translate_choice,
+            &mut model,
+            &mut final_failed,
+        );
+        assert!(!ok);
+        assert_eq!(target_lang, "ja");
+        assert!(model.error.as_deref().unwrap().contains("xx"));
+        assert!(final_failed);
+        assert_eq!(parse_ocr_choice("bogus"), None);
+        assert_eq!(parse_translate_choice("bogus"), None);
+    }
 }
