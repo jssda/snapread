@@ -2,8 +2,11 @@ use crate::model::{
     Capabilities, CaptureOutput, CaptureRequest, OcrResult, PanelModel, PanelOutcome,
     TranslateRequest, Translation,
 };
+use crate::panel::{PanelUpdate, PanelWorker};
 use crate::Result;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 pub trait CaptureBackend: Send + Sync {
     fn name(&self) -> &str;
@@ -38,4 +41,15 @@ pub trait TranslateEngine: Send + Sync {
 pub trait Panel: Send + Sync {
     fn name(&self) -> &str;
     fn show(&self, model: &PanelModel) -> Result<PanelOutcome>;
+
+    fn show_live(
+        &self,
+        model: &PanelModel,
+        image: &Path,
+        updates: Receiver<PanelUpdate>,
+        worker: Arc<dyn PanelWorker>,
+    ) -> Result<PanelOutcome> {
+        let _ = (image, updates, worker);
+        self.show(model)
+    }
 }

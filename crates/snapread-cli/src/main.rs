@@ -17,10 +17,15 @@ use snapread_core::config::{
 };
 use snapread_core::i18n::{tr, Lang};
 use snapread_core::model::{
-    Capabilities, CaptureMode, CaptureRequest, PanelModel, PanelOutcome, RerunRequest,
-    TranslateRequest,
+    Capabilities, CaptureMode, CaptureRequest, PanelModel, TranslateRequest,
 };
-use snapread_core::pipeline::{run_ocr_translate, run_pipeline, PipelineRequest};
+use snapread_core::panel::{
+    panel_update_channel, PanelJob, PanelJobRunner, PanelStage, PanelUpdate, PanelUpdateSender,
+    PanelWorker, RerunPlan, ThreadPanelWorker,
+};
+use snapread_core::pipeline::{
+    run_capture, run_ocr_translate, run_pipeline, PipelineOutput, PipelineRequest,
+};
 use snapread_core::resolve::{
     resolve_annotate, resolve_capture, resolve_ocr, resolve_translate, AnnotateChoice,
     CaptureAvailability, CaptureKind, OcrChoice, TranslateChoice,
@@ -30,6 +35,8 @@ use snapread_core::{ExitCode, Result, SnapreadError};
 use snapread_panel::{resolve_backend, GtkPanel, ResolvedPanelBackend};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -224,15 +231,19 @@ fn build_ocr_engine_for(config: &Config, choice: OcrChoice) -> Box<dyn OcrEngine
 }
 
 fn build_ocr_engine(config: &Config) -> Result<(Box<dyn OcrEngine>, OcrChoice)> {
+    let choice = resolve_ocr_choice(config)?;
+    Ok((build_ocr_engine_for(config, choice), choice))
+}
+
+fn resolve_ocr_choice(config: &Config) -> Result<OcrChoice> {
     let rapid = RapidOcrEngine::new(&config.ocr);
     let rapid_available = rapid.is_available();
-    let choice = resolve_ocr(
+    resolve_ocr(
         config.ocr.engine,
         &config.ocr.order,
         rapid_available,
         llm_configured(&config.ocr.llm),
-    )?;
-    Ok((build_ocr_engine_for(config, choice), choice))
+    )
 }
 
 fn build_translate_engine(config: &Config, choice: TranslateChoice) -> Box<dyn TranslateEngine> {
@@ -333,103 +344,217 @@ fn resolve_panel_for_config(backend: PanelBackend) -> Result<ResolvedPanelBacken
     resolve_backend(backend, &env)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_panel_loop(
-    panel: &GtkPanel,
-    model: &mut PanelModel,
-    target_lang: &mut String,
-    ocr_choice: &mut OcrChoice,
-    translate_choice: &mut TranslateChoice,
-    config: &Config,
-    image: &Path,
-    final_failed: &mut bool,
-) -> Result<()> {
-    let mut outcome = panel.show(model)?;
-    loop {
-        match outcome {
-            PanelOutcome::Closed
-            | PanelOutcome::CopiedOriginal
-            | PanelOutcome::CopiedTranslation => return Ok(()),
-            PanelOutcome::Rerun(request) => {
-                let proceed = apply_rerun_request(
-                    &request,
-                    target_lang,
-                    ocr_choice,
-                    translate_choice,
-                    model,
-                    final_failed,
-                );
-                if !proceed {
-                    outcome = panel.show(model)?;
-                    continue;
-                }
-                let ocr = build_ocr_engine_for(config, *ocr_choice);
-                let translator = build_translate_engine(config, *translate_choice);
-                let combined = config.translate.engine == TranslateEngineKind::Inherit
-                    && matches!(*ocr_choice, OcrChoice::Llm)
-                    && matches!(*translate_choice, TranslateChoice::Llm);
-                match run_ocr_translate(
-                    image,
-                    ocr.as_ref(),
-                    Some(translator.as_ref()),
-                    combined,
-                    target_lang,
-                ) {
-                    Ok(output) => {
-                        model.original = output.ocr.text;
-                        model.translation =
-                            output.translation.as_ref().map(|t| t.translation.clone());
-                        model.error = output.translation_error.clone();
-                        *final_failed = output.translation_error.is_some();
-                    }
-                    Err(err) => {
-                        model.error = Some(err.message());
-                        *final_failed = true;
-                    }
-                }
-                model.ocr_engine = ocr_choice.as_str().to_string();
-                model.translate_engine = translate_choice.as_str().to_string();
-                model.target_lang = target_lang.clone();
-                outcome = panel.show(model)?;
+struct CliPanelJobRunner {
+    config: Config,
+    final_failed: Arc<AtomicBool>,
+}
+
+impl PanelJobRunner for CliPanelJobRunner {
+    fn run(&self, job: PanelJob, updates: &PanelUpdateSender) {
+        let Some(translate_choice) = parse_translate_choice(&job.translate_engine) else {
+            updates.send(PanelUpdate::Failed {
+                stage: PanelStage::Translate,
+                error: format!("未知翻译引擎: {}", job.translate_engine),
+            });
+            self.final_failed.store(true, Ordering::SeqCst);
+            return;
+        };
+        if !is_supported_target_lang(&job.target_lang) {
+            updates.send(PanelUpdate::Failed {
+                stage: PanelStage::Translate,
+                error: format!("不支持的目标语言 {}", job.target_lang),
+            });
+            self.final_failed.store(true, Ordering::SeqCst);
+            return;
+        }
+        match job.plan {
+            RerunPlan::TranslateOnly => {
+                self.run_translate_only(&job, translate_choice, updates);
+            }
+            RerunPlan::OcrAndTranslate => {
+                let Some(ocr_choice) = parse_ocr_choice(&job.ocr_engine) else {
+                    updates.send(PanelUpdate::Failed {
+                        stage: PanelStage::Ocr,
+                        error: format!("未知 OCR 引擎: {}", job.ocr_engine),
+                    });
+                    self.final_failed.store(true, Ordering::SeqCst);
+                    return;
+                };
+                self.run_ocr_and_translate(&job, ocr_choice, translate_choice, updates);
             }
         }
     }
 }
 
-fn apply_rerun_request(
-    request: &RerunRequest,
-    target_lang: &mut String,
-    ocr_choice: &mut OcrChoice,
-    translate_choice: &mut TranslateChoice,
-    model: &mut PanelModel,
-    final_failed: &mut bool,
-) -> bool {
-    if let Some(lang) = &request.target_lang {
-        if is_supported_target_lang(lang) {
-            *target_lang = lang.clone();
+impl CliPanelJobRunner {
+    fn run_translate_only(
+        &self,
+        job: &PanelJob,
+        translate_choice: TranslateChoice,
+        updates: &PanelUpdateSender,
+    ) {
+        let original = job.original.clone().unwrap_or_default();
+        if original.trim().is_empty() {
+            updates.send(PanelUpdate::Failed {
+                stage: PanelStage::Translate,
+                error: snapread_core::pipeline::empty_text_error().message(),
+            });
+            self.final_failed.store(true, Ordering::SeqCst);
+            return;
+        }
+        updates.send(PanelUpdate::Started {
+            stage: PanelStage::Translate,
+        });
+        let translator = build_translate_engine(&self.config, translate_choice);
+        let request = TranslateRequest {
+            text: original,
+            target_lang: job.target_lang.clone(),
+        };
+        match translator.translate(&request) {
+            Ok(translation) => {
+                updates.send(PanelUpdate::TranslationReady {
+                    translation: translation.translation,
+                });
+                self.final_failed.store(false, Ordering::SeqCst);
+            }
+            Err(err) => {
+                updates.send(PanelUpdate::Failed {
+                    stage: PanelStage::Translate,
+                    error: err.message(),
+                });
+                self.final_failed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn run_ocr_and_translate(
+        &self,
+        job: &PanelJob,
+        ocr_choice: OcrChoice,
+        translate_choice: TranslateChoice,
+        updates: &PanelUpdateSender,
+    ) {
+        updates.send(PanelUpdate::Started {
+            stage: PanelStage::Ocr,
+        });
+        let ocr = build_ocr_engine_for(&self.config, ocr_choice);
+        let translator = build_translate_engine(&self.config, translate_choice);
+        let combined = self.config.translate.engine == TranslateEngineKind::Inherit
+            && matches!(ocr_choice, OcrChoice::Llm)
+            && matches!(translate_choice, TranslateChoice::Llm);
+        if combined {
+            match ocr.recognize_with_translation(&job.image, &job.target_lang) {
+                Ok(Some((ocr_result, translation))) => {
+                    updates.send(PanelUpdate::OcrReady {
+                        original: ocr_result.text,
+                    });
+                    updates.send(PanelUpdate::Started {
+                        stage: PanelStage::Translate,
+                    });
+                    updates.send(PanelUpdate::TranslationReady {
+                        translation: translation.translation,
+                    });
+                    self.final_failed.store(false, Ordering::SeqCst);
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    updates.send(PanelUpdate::Failed {
+                        stage: PanelStage::Ocr,
+                        error: err.message(),
+                    });
+                    self.final_failed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+        let ocr_result = match ocr.recognize(&job.image) {
+            Ok(result) => result,
+            Err(err) => {
+                updates.send(PanelUpdate::Failed {
+                    stage: PanelStage::Ocr,
+                    error: err.message(),
+                });
+                self.final_failed.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        updates.send(PanelUpdate::OcrReady {
+            original: ocr_result.text.clone(),
+        });
+        updates.send(PanelUpdate::Started {
+            stage: PanelStage::Translate,
+        });
+        let request = TranslateRequest {
+            text: ocr_result.text,
+            target_lang: job.target_lang.clone(),
+        };
+        match translator.translate(&request) {
+            Ok(translation) => {
+                updates.send(PanelUpdate::TranslationReady {
+                    translation: translation.translation,
+                });
+                self.final_failed.store(false, Ordering::SeqCst);
+            }
+            Err(err) => {
+                updates.send(PanelUpdate::Failed {
+                    stage: PanelStage::Translate,
+                    error: err.message(),
+                });
+                self.final_failed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn print_capture_output(output: &PipelineOutput, json: bool, lang: Lang) -> Result<()> {
+    if json {
+        let value = serde_json::json!({
+            "capture": {
+                "path": output.capture.path,
+                "annotated": output.capture.annotated,
+            },
+            "ocr": output.ocr,
+            "translation": output.translation,
+            "translation_error": output.translation_error,
+            "total_ms": output.total_ms,
+        });
+        let text = serde_json::to_string(&value)
+            .map_err(|err| SnapreadError::Parse(format!("输出 JSON 失败: {err}")))?;
+        println!("{text}");
+    } else {
+        let annotated_suffix = if output.capture.annotated {
+            format!(" ({})", tr(lang, "capture.annotated"))
         } else {
-            model.error = Some(format!("不支持的目标语言 {lang}"));
-            *final_failed = true;
-            return false;
+            String::new()
+        };
+        println!(
+            "{}: {}{}",
+            tr(lang, "capture.saved"),
+            output.capture.path.display(),
+            annotated_suffix
+        );
+        println!("{}:\n{}", tr(lang, "pipeline.original"), output.ocr.text);
+        match (&output.translation, &output.translation_error) {
+            (Some(translation), _) => {
+                println!(
+                    "{}:\n{}",
+                    tr(lang, "pipeline.translation"),
+                    translation.translation
+                );
+            }
+            (None, Some(err)) => {
+                eprintln!("{}: {}", tr(lang, "pipeline.translation_failed"), err);
+            }
+            (None, None) => {}
         }
     }
-    if let Some(engine) = &request.ocr_engine {
-        if let Some(choice) = parse_ocr_choice(engine) {
-            *ocr_choice = choice;
-        }
-    }
-    if let Some(engine) = &request.translate_engine {
-        if let Some(choice) = parse_translate_choice(engine) {
-            *translate_choice = choice;
-        }
-    }
-    model.error = None;
-    true
+    Ok(())
 }
 
 fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -> Result<ExitCode> {
     let mode = CaptureMode::parse(&args.mode)?;
-    let mut target_lang = args
+    let target_lang = args
         .to
         .clone()
         .unwrap_or_else(|| config.translate.target_lang.clone());
@@ -487,8 +612,94 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         annotate: matches!(annotate_choice, AnnotateChoice::Host),
     };
 
-    let (ocr_engine, mut ocr_choice) = build_ocr_engine(config)?;
-    let mut translate_choice = resolve_translate(
+    let use_panel = !(args.json || no_panel);
+    let resolved_panel = if use_panel {
+        match resolve_panel_for_config(config.panel.backend)? {
+            ResolvedPanelBackend::None => None,
+            backend => Some(backend),
+        }
+    } else {
+        None
+    };
+
+    if resolved_panel.is_some() {
+        let ocr_choice = resolve_ocr_choice(config)?;
+        let translate_choice = resolve_translate(
+            config.translate.engine,
+            matches!(ocr_choice, OcrChoice::Llm),
+        );
+        let capture = run_capture(
+            capture_backend.as_ref(),
+            capture_request,
+            annotate_backend.as_deref(),
+        )?;
+        let model = build_panel_model(
+            String::new(),
+            None,
+            ocr_choice.as_str(),
+            translate_choice.as_str(),
+            &target_lang,
+            None,
+            config,
+        );
+        let final_failed = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(CliPanelJobRunner {
+            config: config.clone(),
+            final_failed: final_failed.clone(),
+        });
+        let (update_tx, update_rx) = panel_update_channel();
+        let worker: Arc<dyn PanelWorker> = Arc::new(ThreadPanelWorker::new(runner, update_tx));
+        worker.start(PanelJob::ocr_and_translate(
+            capture.path.clone(),
+            ocr_choice.as_str().to_string(),
+            translate_choice.as_str().to_string(),
+            target_lang.clone(),
+        ));
+        let panel = GtkPanel::new(&config.panel, lang);
+        let panel_result = panel.show_live(&model, &capture.path, update_rx, worker);
+        match panel_result {
+            Ok(_) => {
+                return Ok(if final_failed.load(Ordering::SeqCst) {
+                    ExitCode::Failure
+                } else {
+                    ExitCode::Success
+                });
+            }
+            Err(err) if config.panel.backend == PanelBackend::Auto => {
+                eprintln!("{}: {} (panel fallback)", tr(lang, "error.prefix"), err);
+                let started = std::time::Instant::now();
+                let ocr_engine = build_ocr_engine_for(config, ocr_choice);
+                let translator = build_translate_engine(config, translate_choice);
+                let combined = config.translate.engine == TranslateEngineKind::Inherit
+                    && matches!(ocr_choice, OcrChoice::Llm)
+                    && matches!(translate_choice, TranslateChoice::Llm);
+                let out = run_ocr_translate(
+                    &capture.path,
+                    ocr_engine.as_ref(),
+                    Some(translator.as_ref()),
+                    combined,
+                    &target_lang,
+                )?;
+                let output = PipelineOutput {
+                    capture,
+                    ocr: out.ocr,
+                    translation: out.translation,
+                    translation_error: out.translation_error,
+                    total_ms: started.elapsed().as_millis() as u64,
+                };
+                print_capture_output(&output, args.json, lang)?;
+                return Ok(if output.translation_error.is_some() {
+                    ExitCode::Failure
+                } else {
+                    ExitCode::Success
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let (ocr_engine, ocr_choice) = build_ocr_engine(config)?;
+    let translate_choice = resolve_translate(
         config.translate.engine,
         matches!(ocr_choice, OcrChoice::Llm),
     );
@@ -506,97 +717,7 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         target_lang: target_lang.clone(),
     })?;
 
-    let use_panel = !(args.json || no_panel);
-    let resolved_panel = if use_panel {
-        match resolve_panel_for_config(config.panel.backend)? {
-            ResolvedPanelBackend::None => None,
-            backend => Some(backend),
-        }
-    } else {
-        None
-    };
-
-    if resolved_panel.is_some() {
-        let panel = GtkPanel::new(&config.panel, lang);
-        let mut model = build_panel_model(
-            output.ocr.text.clone(),
-            output
-                .translation
-                .as_ref()
-                .map(|translation| translation.translation.clone()),
-            ocr_choice.as_str(),
-            translate_choice.as_str(),
-            &target_lang,
-            output.translation_error.clone(),
-            config,
-        );
-        let mut final_failed = output.translation_error.is_some();
-        let panel_result = run_panel_loop(
-            &panel,
-            &mut model,
-            &mut target_lang,
-            &mut ocr_choice,
-            &mut translate_choice,
-            config,
-            &output.capture.path,
-            &mut final_failed,
-        );
-        match panel_result {
-            Ok(()) => {
-                return Ok(if final_failed {
-                    ExitCode::Failure
-                } else {
-                    ExitCode::Success
-                });
-            }
-            Err(err) if config.panel.backend == PanelBackend::Auto => {
-                eprintln!("{}: {} (panel fallback)", tr(lang, "error.prefix"), err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    if args.json {
-        let value = serde_json::json!({
-            "capture": {
-                "path": output.capture.path,
-                "annotated": output.capture.annotated,
-            },
-            "ocr": output.ocr,
-            "translation": output.translation,
-            "translation_error": output.translation_error,
-            "total_ms": output.total_ms,
-        });
-        let text = serde_json::to_string(&value)
-            .map_err(|err| SnapreadError::Parse(format!("输出 JSON 失败: {err}")))?;
-        println!("{text}");
-    } else {
-        let annotated_suffix = if output.capture.annotated {
-            format!(" ({})", tr(lang, "capture.annotated"))
-        } else {
-            String::new()
-        };
-        println!(
-            "{}: {}{}",
-            tr(lang, "capture.saved"),
-            output.capture.path.display(),
-            annotated_suffix
-        );
-        println!("{}:\n{}", tr(lang, "pipeline.original"), output.ocr.text);
-        match (&output.translation, &output.translation_error) {
-            (Some(translation), _) => {
-                println!(
-                    "{}:\n{}",
-                    tr(lang, "pipeline.translation"),
-                    translation.translation
-                );
-            }
-            (None, Some(err)) => {
-                eprintln!("{}: {}", tr(lang, "pipeline.translation_failed"), err);
-            }
-            (None, None) => {}
-        }
-    }
+    print_capture_output(&output, args.json, lang)?;
 
     if output.translation_error.is_some() {
         return Ok(ExitCode::Failure);
@@ -983,56 +1104,76 @@ mod tests {
     }
 
     #[test]
-    fn rerun_request_updates_choices_and_rejects_unknown_lang() {
+    fn panel_job_runner_reports_failures_without_network() {
         let config = Config::default();
-        let mut model = build_panel_model(
-            "hello".into(),
-            None,
-            "rapidocr_py",
-            "google",
-            "zh-CN",
-            None,
-            &config,
-        );
-        let mut target_lang = "zh-CN".to_string();
-        let mut ocr_choice = OcrChoice::RapidOcrPy;
-        let mut translate_choice = TranslateChoice::Google;
-        let mut final_failed = false;
+        let final_failed = Arc::new(AtomicBool::new(false));
+        let runner = CliPanelJobRunner {
+            config,
+            final_failed: final_failed.clone(),
+        };
+        let (tx, rx) = panel_update_channel();
+        let sender = PanelUpdateSender::new(tx);
+        let timeout = std::time::Duration::from_secs(2);
 
-        let ok = apply_rerun_request(
-            &RerunRequest {
-                ocr_engine: Some("llm".into()),
-                translate_engine: Some("llm".into()),
-                target_lang: Some("ja".into()),
-            },
-            &mut target_lang,
-            &mut ocr_choice,
-            &mut translate_choice,
-            &mut model,
-            &mut final_failed,
+        runner.run(
+            PanelJob::ocr_and_translate(
+                PathBuf::from("/tmp/snapread-test.png"),
+                "bogus".into(),
+                "google".into(),
+                "zh-CN".into(),
+            ),
+            &sender,
         );
-        assert!(ok);
-        assert_eq!(target_lang, "ja");
-        assert_eq!(ocr_choice, OcrChoice::Llm);
-        assert_eq!(translate_choice, TranslateChoice::Llm);
-        assert!(!final_failed);
+        let update = rx.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            update,
+            PanelUpdate::Failed {
+                stage: PanelStage::Ocr,
+                error: "未知 OCR 引擎: bogus".into(),
+            }
+        );
+        assert!(final_failed.load(Ordering::SeqCst));
 
-        let ok = apply_rerun_request(
-            &RerunRequest {
-                ocr_engine: None,
-                translate_engine: None,
-                target_lang: Some("xx".into()),
-            },
-            &mut target_lang,
-            &mut ocr_choice,
-            &mut translate_choice,
-            &mut model,
-            &mut final_failed,
+        final_failed.store(false, Ordering::SeqCst);
+        runner.run(
+            PanelJob::translate_only(
+                PathBuf::from("/tmp/snapread-test.png"),
+                "   ".into(),
+                "rapidocr_py".into(),
+                "google".into(),
+                "zh-CN".into(),
+            ),
+            &sender,
         );
-        assert!(!ok);
-        assert_eq!(target_lang, "ja");
-        assert!(model.error.as_deref().unwrap().contains("xx"));
-        assert!(final_failed);
+        let update = rx.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            update,
+            PanelUpdate::Failed {
+                stage: PanelStage::Translate,
+                ..
+            }
+        ));
+        assert!(final_failed.load(Ordering::SeqCst));
+
+        final_failed.store(false, Ordering::SeqCst);
+        runner.run(
+            PanelJob::ocr_and_translate(
+                PathBuf::from("/tmp/snapread-test.png"),
+                "rapidocr_py".into(),
+                "google".into(),
+                "xx".into(),
+            ),
+            &sender,
+        );
+        let update = rx.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            update,
+            PanelUpdate::Failed {
+                stage: PanelStage::Translate,
+                ..
+            }
+        ));
+        assert!(final_failed.load(Ordering::SeqCst));
         assert_eq!(parse_ocr_choice("bogus"), None);
         assert_eq!(parse_translate_choice("bogus"), None);
     }

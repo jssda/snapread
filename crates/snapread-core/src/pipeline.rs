@@ -81,15 +81,24 @@ pub fn run_ocr_translate(
     })
 }
 
-pub fn run_pipeline(req: &PipelineRequest<'_>) -> Result<PipelineOutput> {
-    let started = Instant::now();
-    let mut capture = req.capture.capture(&req.capture_request)?;
-    if !capture.annotated {
-        if let Some(annotate) = req.annotate {
-            capture.path = annotate.annotate(&capture.path)?;
-            capture.annotated = true;
+pub fn run_capture(
+    capture: &dyn CaptureBackend,
+    capture_request: CaptureRequest,
+    annotate: Option<&dyn AnnotateBackend>,
+) -> Result<CaptureOutput> {
+    let mut output = capture.capture(&capture_request)?;
+    if !output.annotated {
+        if let Some(annotate) = annotate {
+            output.path = annotate.annotate(&output.path)?;
+            output.annotated = true;
         }
     }
+    Ok(output)
+}
+
+pub fn run_pipeline(req: &PipelineRequest<'_>) -> Result<PipelineOutput> {
+    let started = Instant::now();
+    let capture = run_capture(req.capture, req.capture_request.clone(), req.annotate)?;
 
     let mut translation = None;
     let mut translation_error = None;
