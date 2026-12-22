@@ -6,14 +6,28 @@ use crate::{Result, SnapreadError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureKind {
     Dms,
+    Portal,
+    Grim,
+    X11,
 }
 
 impl CaptureKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dms => "dms",
+            Self::Portal => "portal",
+            Self::Grim => "grim",
+            Self::X11 => "x11",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureAvailability {
+    pub dms: bool,
+    pub portal: bool,
+    pub grim: bool,
+    pub x11: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,19 +79,28 @@ impl TranslateChoice {
     }
 }
 
-pub fn resolve_capture(configured: CaptureBackendKind, dms_available: bool) -> Result<CaptureKind> {
+pub fn resolve_capture(
+    configured: CaptureBackendKind,
+    availability: CaptureAvailability,
+) -> Result<CaptureKind> {
     match configured {
         CaptureBackendKind::Auto => {
-            if dms_available {
+            if availability.dms {
                 Ok(CaptureKind::Dms)
+            } else if availability.portal {
+                Ok(CaptureKind::Portal)
+            } else if availability.grim {
+                Ok(CaptureKind::Grim)
+            } else if availability.x11 {
+                Ok(CaptureKind::X11)
             } else {
                 Err(SnapreadError::Unavailable(
-                    "没有可用的抓图后端（M1 仅实现 capture-dms）".into(),
+                    "没有可用的抓图后端（已探测 dms/portal/grim/x11）".into(),
                 ))
             }
         }
         CaptureBackendKind::Dms => {
-            if dms_available {
+            if availability.dms {
                 Ok(CaptureKind::Dms)
             } else {
                 Err(SnapreadError::Unavailable(
@@ -85,10 +108,38 @@ pub fn resolve_capture(configured: CaptureBackendKind, dms_available: bool) -> R
                 ))
             }
         }
-        other => Err(SnapreadError::Unavailable(format!(
-            "抓图后端 {} 在 M1 尚未实现",
-            other.as_str()
-        ))),
+        CaptureBackendKind::Portal => {
+            if availability.portal {
+                Ok(CaptureKind::Portal)
+            } else {
+                Err(SnapreadError::Unavailable(
+                    "capture-portal 不可用：需要 org.freedesktop.portal.Screenshot 与会话 D-Bus"
+                        .into(),
+                ))
+            }
+        }
+        CaptureBackendKind::Grim => {
+            if availability.grim {
+                Ok(CaptureKind::Grim)
+            } else {
+                Err(SnapreadError::Unavailable(
+                    "capture-grim 不可用：需要 PATH 中存在 grim 与 slurp".into(),
+                ))
+            }
+        }
+        CaptureBackendKind::X11 => {
+            if availability.x11 {
+                Ok(CaptureKind::X11)
+            } else {
+                Err(SnapreadError::Unavailable(
+                    "capture-x11 不可用：需要 X11 DISPLAY、非 Wayland 会话以及 maim 或 scrot"
+                        .into(),
+                ))
+            }
+        }
+        CaptureBackendKind::Gnome | CaptureBackendKind::Macos | CaptureBackendKind::Win => Err(
+            SnapreadError::Unavailable(format!("抓图后端 {} 尚未实现", configured.as_str())),
+        ),
     }
 }
 
@@ -179,26 +230,108 @@ mod tests {
 
     #[test]
     fn capture_resolution_matrix() {
-        assert_eq!(
-            resolve_capture(CaptureBackendKind::Auto, true).unwrap(),
-            CaptureKind::Dms
-        );
-        assert!(resolve_capture(CaptureBackendKind::Auto, false).is_err());
-        assert_eq!(
-            resolve_capture(CaptureBackendKind::Dms, true).unwrap(),
-            CaptureKind::Dms
-        );
-        assert!(resolve_capture(CaptureBackendKind::Dms, false).is_err());
+        let all = CaptureAvailability {
+            dms: true,
+            portal: true,
+            grim: true,
+            x11: true,
+        };
+        let cases = [
+            (all, Ok(CaptureKind::Dms)),
+            (
+                CaptureAvailability { dms: false, ..all },
+                Ok(CaptureKind::Portal),
+            ),
+            (
+                CaptureAvailability {
+                    dms: false,
+                    portal: false,
+                    ..all
+                },
+                Ok(CaptureKind::Grim),
+            ),
+            (
+                CaptureAvailability {
+                    dms: false,
+                    portal: false,
+                    grim: false,
+                    x11: true,
+                },
+                Ok(CaptureKind::X11),
+            ),
+            (CaptureAvailability::default(), Err(())),
+        ];
+        for (availability, expected) in cases {
+            match expected {
+                Ok(kind) => {
+                    assert_eq!(
+                        resolve_capture(CaptureBackendKind::Auto, availability).unwrap(),
+                        kind
+                    );
+                }
+                Err(()) => {
+                    assert!(resolve_capture(CaptureBackendKind::Auto, availability).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_explicit_backend_matrix() {
+        let all = CaptureAvailability {
+            dms: true,
+            portal: true,
+            grim: true,
+            x11: true,
+        };
+        let none = CaptureAvailability::default();
+        let cases = [
+            (CaptureBackendKind::Dms, CaptureKind::Dms),
+            (CaptureBackendKind::Portal, CaptureKind::Portal),
+            (CaptureBackendKind::Grim, CaptureKind::Grim),
+            (CaptureBackendKind::X11, CaptureKind::X11),
+        ];
+        for (configured, kind) in cases {
+            assert_eq!(resolve_capture(configured, all).unwrap(), kind);
+            assert!(resolve_capture(configured, none).is_err());
+        }
         for kind in [
-            CaptureBackendKind::Grim,
-            CaptureBackendKind::Portal,
             CaptureBackendKind::Gnome,
             CaptureBackendKind::Macos,
             CaptureBackendKind::Win,
-            CaptureBackendKind::X11,
         ] {
-            assert!(resolve_capture(kind, true).is_err());
+            assert!(resolve_capture(kind, all).is_err());
         }
+    }
+
+    #[test]
+    fn capture_auto_falls_back_to_next_available_in_order() {
+        let portal_only = CaptureAvailability {
+            portal: true,
+            grim: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_capture(CaptureBackendKind::Auto, portal_only).unwrap(),
+            CaptureKind::Portal
+        );
+        let grim_x11 = CaptureAvailability {
+            grim: true,
+            x11: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_capture(CaptureBackendKind::Auto, grim_x11).unwrap(),
+            CaptureKind::Grim
+        );
+        let x11_only = CaptureAvailability {
+            x11: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_capture(CaptureBackendKind::Auto, x11_only).unwrap(),
+            CaptureKind::X11
+        );
     }
 
     #[test]
