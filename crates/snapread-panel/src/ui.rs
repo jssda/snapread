@@ -11,17 +11,25 @@ use gtk4::{
     Orientation, PolicyType, ScrolledWindow, Spinner, TextView, Window, WindowHandle,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use snapread_core::config::{env_state_path, PanelBackend, PanelConfig};
+use snapread_core::config::{env_state_path, is_supported_target_lang, PanelBackend, PanelConfig};
 use snapread_core::i18n::{tr, Lang};
 use snapread_core::model::{LangOption, PanelModel, PanelOutcome, RerunRequest};
+use snapread_core::panel::{
+    plan_for_request, PanelJob, PanelPhase, PanelStage, PanelUpdate, PanelViewState, PanelWorker,
+    RerunPlan,
+};
 use snapread_core::traits::Panel;
 use snapread_core::{Result, SnapreadError};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Once};
+use std::time::Duration;
 
 static THEME_INIT: Once = Once::new();
+
+const UPDATE_POLL_MS: u64 = 40;
 
 #[derive(Debug, Clone)]
 pub struct GtkPanel {
@@ -53,8 +61,162 @@ impl Panel for GtkPanel {
     }
 
     fn show(&self, model: &PanelModel) -> Result<PanelOutcome> {
-        run_panel(self, model)
+        run_panel(self, model, None)
     }
+
+    fn show_live(
+        &self,
+        model: &PanelModel,
+        image: &Path,
+        updates: Receiver<PanelUpdate>,
+        worker: Arc<dyn PanelWorker>,
+    ) -> Result<PanelOutcome> {
+        run_panel(
+            self,
+            model,
+            Some(LivePanel {
+                image: image.to_path_buf(),
+                updates,
+                worker,
+            }),
+        )
+    }
+}
+
+struct LivePanel {
+    image: PathBuf,
+    updates: Receiver<PanelUpdate>,
+    worker: Arc<dyn PanelWorker>,
+}
+
+struct PanelUiState {
+    model: PanelModel,
+    view: PanelViewState,
+    active_job: Option<PanelJob>,
+    image: PathBuf,
+}
+
+impl PanelUiState {
+    fn new(model: &PanelModel, image: PathBuf) -> Self {
+        Self {
+            model: model.clone(),
+            view: PanelViewState::from_model(model),
+            active_job: None,
+            image,
+        }
+    }
+
+    fn apply_update(&mut self, update: PanelUpdate) {
+        let ocr_ready = matches!(update, PanelUpdate::OcrReady { .. });
+        let translation_ready = matches!(update, PanelUpdate::TranslationReady { .. });
+        self.view.apply(update);
+        self.model.original = self.view.original.clone();
+        self.model.translation = self.view.translation.clone();
+        self.model.error = self.view.error.clone();
+        if ocr_ready {
+            if let Some(job) = &self.active_job {
+                self.model.ocr_engine = job.ocr_engine.clone();
+            }
+        }
+        if translation_ready {
+            if let Some(job) = &self.active_job {
+                self.model.translate_engine = job.translate_engine.clone();
+                self.model.target_lang = job.target_lang.clone();
+            }
+        }
+    }
+
+    fn begin_job(&mut self, job: PanelJob) {
+        let plan = job.plan;
+        self.view.begin_job(plan);
+        self.model.original = self.view.original.clone();
+        self.model.translation = None;
+        self.model.error = None;
+        self.active_job = Some(job);
+    }
+}
+
+#[derive(Clone)]
+struct PanelWidgets {
+    lang: Lang,
+    ocr_dropdown: DropDown,
+    translate_dropdown: DropDown,
+    lang_dropdown: DropDown,
+    rerun_button: Button,
+    retry_button: Button,
+    bar: GtkBox,
+    spinner: Spinner,
+    bar_label: Label,
+    original_view: TextView,
+    translation_view: TextView,
+    copy_original_button: Button,
+    copy_translation_button: Button,
+}
+
+fn set_view_text(view: &TextView, text: &str) {
+    let buffer = view.buffer();
+    let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
+    if current.as_str() != text {
+        buffer.set_text(text);
+    }
+}
+
+fn render_panel(widgets: &PanelWidgets, state: &PanelUiState) {
+    let lang = widgets.lang;
+    set_view_text(&widgets.original_view, &state.view.original);
+    let translation_text = match state.view.translation_placeholder_key() {
+        Some(key) => tr(lang, key).to_string(),
+        None => state.view.translation.clone().unwrap_or_default(),
+    };
+    set_view_text(&widgets.translation_view, &translation_text);
+
+    match state.view.phase {
+        PanelPhase::Recognizing | PanelPhase::Translating => {
+            widgets.bar.set_visible(true);
+            widgets.spinner.set_visible(true);
+            if !widgets.spinner.is_spinning() {
+                widgets.spinner.start();
+            }
+            let key = state.view.status_key().unwrap_or("panel.loading");
+            widgets.bar_label.set_text(tr(lang, key));
+            widgets.retry_button.set_visible(false);
+        }
+        PanelPhase::Failed => {
+            widgets.bar.set_visible(true);
+            if widgets.spinner.is_spinning() {
+                widgets.spinner.stop();
+            }
+            widgets.spinner.set_visible(false);
+            let error = state.view.error.as_deref().unwrap_or("");
+            widgets
+                .bar_label
+                .set_text(&format!("{}: {}", tr(lang, "panel.error"), error));
+            widgets.retry_button.set_visible(true);
+        }
+        PanelPhase::Idle => {
+            widgets.bar.set_visible(false);
+            if widgets.spinner.is_spinning() {
+                widgets.spinner.stop();
+            }
+            widgets.spinner.set_visible(false);
+            widgets.retry_button.set_visible(false);
+        }
+    }
+
+    let enabled = state.view.controls_enabled();
+    widgets.ocr_dropdown.set_sensitive(enabled);
+    widgets.translate_dropdown.set_sensitive(enabled);
+    widgets.lang_dropdown.set_sensitive(enabled);
+    widgets.rerun_button.set_sensitive(enabled);
+
+    let copy_original = copy_payload(&state.model, CopyTarget::Original);
+    let copy_translation = copy_payload(&state.model, CopyTarget::Translation);
+    widgets
+        .copy_original_button
+        .set_sensitive(enabled && !copy_original.is_empty());
+    widgets
+        .copy_translation_button
+        .set_sensitive(enabled && !copy_translation.is_empty());
 }
 
 fn ensure_gtk() -> Result<()> {
@@ -197,7 +359,11 @@ fn build_text_column(title: &str, text: &str) -> (GtkBox, TextView) {
     (column, view)
 }
 
-fn run_panel(panel: &GtkPanel, model: &PanelModel) -> Result<PanelOutcome> {
+fn run_panel(
+    panel: &GtkPanel,
+    model: &PanelModel,
+    live: Option<LivePanel>,
+) -> Result<PanelOutcome> {
     ensure_gtk()?;
     let mut env = PanelEnv::detect();
     env.layer_shell_supported = if env.wayland_display && !env.gnome {
@@ -371,17 +537,6 @@ fn run_panel(panel: &GtkPanel, model: &PanelModel) -> Result<PanelOutcome> {
     bar.append(&spinner);
     bar.append(&bar_label);
     bar.append(&retry_button);
-    if let Some(error) = &model.error {
-        spinner.set_visible(false);
-        bar_label.set_text(&format!("{}: {error}", tr(panel.lang, "panel.error")));
-        retry_button.set_visible(true);
-    } else if model.original.is_empty() && model.translation.is_none() {
-        spinner.start();
-        bar_label.set_text(tr(panel.lang, "panel.loading"));
-        retry_button.set_visible(false);
-    } else {
-        bar.set_visible(false);
-    }
     root.append(&bar);
 
     let body = GtkBox::new(Orientation::Horizontal, 8);
@@ -411,14 +566,45 @@ fn run_panel(panel: &GtkPanel, model: &PanelModel) -> Result<PanelOutcome> {
     bottom.append(&status_label);
     root.append(&bottom);
 
+    let (live_updates, live_worker, live_image) = match live {
+        Some(live) => (Some(live.updates), Some(live.worker), live.image),
+        None => (None, None, PathBuf::new()),
+    };
+    let state = Rc::new(RefCell::new(PanelUiState::new(model, live_image)));
+    let widgets = PanelWidgets {
+        lang: panel.lang,
+        ocr_dropdown: ocr_dropdown.clone(),
+        translate_dropdown: translate_dropdown.clone(),
+        lang_dropdown: lang_dropdown.clone(),
+        rerun_button: rerun_button.clone(),
+        retry_button: retry_button.clone(),
+        bar: bar.clone(),
+        spinner: spinner.clone(),
+        bar_label: bar_label.clone(),
+        original_view: original_view.clone(),
+        translation_view: translation_view.clone(),
+        copy_original_button: copy_original_button.clone(),
+        copy_translation_button: copy_translation_button.clone(),
+    };
+    render_panel(&widgets, &state.borrow());
+
     let connect_copy = |button: &Button, target: CopyTarget| {
-        let model = model.clone();
+        let state = state.clone();
         let outcome = outcome.clone();
         let main_loop = main_loop.clone();
         let status_label = status_label.clone();
         let lang = panel.lang;
         button.connect_clicked(move |_| {
-            let text = copy_payload(&model, target);
+            let text = {
+                let current = state.borrow();
+                if current.view.is_busy() {
+                    return;
+                }
+                copy_payload(&current.model, target)
+            };
+            if text.is_empty() {
+                return;
+            }
             match clipboard::write_clipboard(&text) {
                 Ok(()) => {
                     let value = match target {
@@ -438,24 +624,105 @@ fn run_panel(panel: &GtkPanel, model: &PanelModel) -> Result<PanelOutcome> {
     connect_copy(&copy_original_button, CopyTarget::Original);
     connect_copy(&copy_translation_button, CopyTarget::Translation);
 
-    {
-        let outcome = outcome.clone();
-        let main_loop = main_loop.clone();
+    let trigger_live: Option<Rc<dyn Fn()>> = live_worker.map(|worker| {
+        let state = state.clone();
+        let widgets = widgets.clone();
         let make_rerun = make_rerun.clone();
-        rerun_button.connect_clicked(move |_| {
-            *outcome.borrow_mut() = Some(PanelOutcome::Rerun(make_rerun()));
-            main_loop.quit();
+        let trigger: Rc<dyn Fn()> = Rc::new(move || {
+            if state.borrow().view.is_busy() {
+                return;
+            }
+            let request = make_rerun();
+            if let Some(lang_code) = &request.target_lang {
+                if !is_supported_target_lang(lang_code) {
+                    let mut current = state.borrow_mut();
+                    current.view.apply(PanelUpdate::Failed {
+                        stage: PanelStage::Translate,
+                        error: format!("不支持的目标语言 {lang_code}"),
+                    });
+                    current.model.error = current.view.error.clone();
+                    render_panel(&widgets, &current);
+                    return;
+                }
+            }
+            let (plan, image, original, ocr_engine, translate_engine, target_lang) = {
+                let current = state.borrow();
+                let plan = plan_for_request(&current.model, &request);
+                (
+                    plan,
+                    current.image.clone(),
+                    current.view.original.clone(),
+                    request
+                        .ocr_engine
+                        .clone()
+                        .unwrap_or_else(|| current.model.ocr_engine.clone()),
+                    request
+                        .translate_engine
+                        .clone()
+                        .unwrap_or_else(|| current.model.translate_engine.clone()),
+                    request
+                        .target_lang
+                        .clone()
+                        .unwrap_or_else(|| current.model.target_lang.clone()),
+                )
+            };
+            let job = match plan {
+                RerunPlan::TranslateOnly => PanelJob::translate_only(
+                    image,
+                    original,
+                    ocr_engine,
+                    translate_engine,
+                    target_lang,
+                ),
+                RerunPlan::OcrAndTranslate => {
+                    PanelJob::ocr_and_translate(image, ocr_engine, translate_engine, target_lang)
+                }
+            };
+            {
+                let mut current = state.borrow_mut();
+                current.begin_job(job.clone());
+                render_panel(&widgets, &current);
+            }
+            worker.start(job);
         });
+        trigger
+    });
+
+    match &trigger_live {
+        Some(trigger) => {
+            let trigger_rerun = trigger.clone();
+            rerun_button.connect_clicked(move |_| trigger_rerun());
+            let trigger_retry = trigger.clone();
+            retry_button.connect_clicked(move |_| trigger_retry());
+            let trigger_ocr = trigger.clone();
+            ocr_dropdown.connect_selected_notify(move |_| trigger_ocr());
+            let trigger_translate = trigger.clone();
+            translate_dropdown.connect_selected_notify(move |_| trigger_translate());
+            let trigger_lang = trigger.clone();
+            lang_dropdown.connect_selected_notify(move |_| trigger_lang());
+        }
+        None => {
+            {
+                let outcome = outcome.clone();
+                let main_loop = main_loop.clone();
+                let make_rerun = make_rerun.clone();
+                rerun_button.connect_clicked(move |_| {
+                    *outcome.borrow_mut() = Some(PanelOutcome::Rerun(make_rerun()));
+                    main_loop.quit();
+                });
+            }
+            {
+                let outcome = outcome.clone();
+                let main_loop = main_loop.clone();
+                let make_rerun = make_rerun.clone();
+                retry_button.connect_clicked(move |_| {
+                    *outcome.borrow_mut() = Some(PanelOutcome::Rerun(make_rerun()));
+                    main_loop.quit();
+                });
+            }
+        }
     }
-    {
-        let outcome = outcome.clone();
-        let main_loop = main_loop.clone();
-        let make_rerun = make_rerun.clone();
-        retry_button.connect_clicked(move |_| {
-            *outcome.borrow_mut() = Some(PanelOutcome::Rerun(make_rerun()));
-            main_loop.quit();
-        });
-    }
+
     {
         let outcome = outcome.clone();
         let main_loop = main_loop.clone();
@@ -520,9 +787,49 @@ fn run_panel(panel: &GtkPanel, model: &PanelModel) -> Result<PanelOutcome> {
     }
     window.add_controller(key_controller);
 
+    let timer_done = Rc::new(Cell::new(false));
+    let timer_id: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    if let Some(updates) = live_updates {
+        let state = state.clone();
+        let widgets = widgets.clone();
+        let timer_done = timer_done.clone();
+        let source_id = glib::timeout_add_local(Duration::from_millis(UPDATE_POLL_MS), move || {
+            let mut applied = false;
+            loop {
+                match updates.try_recv() {
+                    Ok(update) => {
+                        state.borrow_mut().apply_update(update);
+                        applied = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if applied {
+                            let current = state.borrow();
+                            render_panel(&widgets, &current);
+                        }
+                        timer_done.set(true);
+                        return glib::ControlFlow::Break;
+                    }
+                }
+            }
+            if applied {
+                let current = state.borrow();
+                render_panel(&widgets, &current);
+            }
+            glib::ControlFlow::Continue
+        });
+        *timer_id.borrow_mut() = Some(source_id);
+    }
+
     window.set_child(Some(&root));
     window.present();
     main_loop.run();
+
+    if !timer_done.get() {
+        if let Some(source_id) = timer_id.borrow_mut().take() {
+            source_id.remove();
+        }
+    }
 
     if panel.remember_position {
         let width = window.width();
