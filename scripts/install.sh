@@ -13,6 +13,8 @@ BIN_DIR="$PREFIX/.local/bin"
 SHARE_DIR="$PREFIX/.local/share/snapread"
 CONFIG_DIR="$PREFIX/.config/snapread"
 STATE_DIR="$PREFIX/.local/state/snapread"
+VENV_DIR="$SHARE_DIR/venv"
+VENV_PY="$VENV_DIR/bin/python"
 
 echo "==> 安装二进制到 $BIN_DIR/snapread"
 install -Dm755 target/release/snapread "$BIN_DIR/snapread"
@@ -23,15 +25,42 @@ install -Dm644 python/ocr_helper.py "$SHARE_DIR/ocr_helper.py"
 echo "==> 创建配置目录与状态目录"
 mkdir -p "$CONFIG_DIR" "$STATE_DIR"
 
-VENV_PY="$HOME/.local/share/gradia-capture/venv/bin/python"
+print_venv_manual_steps() {
+  echo "  可手动创建 RapidOCR venv:" >&2
+  echo "    uv venv \"$VENV_DIR\"" >&2
+  echo "    uv pip install --python \"$VENV_PY\" rapidocr onnxruntime" >&2
+  echo "  或使用 python3:" >&2
+  echo "    python3 -m venv \"$VENV_DIR\"" >&2
+  echo "    \"$VENV_DIR/bin/pip\" install rapidocr onnxruntime" >&2
+  echo "  也可以在 config.toml 中修改 ocr.rapidocr_python 指向已有 Python 环境." >&2
+}
+
 if [ -x "$VENV_PY" ]; then
   echo "==> RapidOCR venv 存在: $VENV_PY"
+elif [ "${SNAPREAD_SKIP_VENV:-}" = "1" ]; then
+  echo "==> 已设置 SNAPREAD_SKIP_VENV=1, 跳过 RapidOCR venv 自动创建: $VENV_DIR"
 else
-  echo "警告: 未找到 RapidOCR venv: $VENV_PY" >&2
-  echo "  可用 uv 创建并安装 rapidocr:" >&2
-  echo "    uv venv ~/.local/share/gradia-capture/venv" >&2
-  echo "    uv pip install --python ~/.local/share/gradia-capture/venv/bin/python rapidocr onnxruntime" >&2
-  echo "  也可以在 config.toml 中修改 ocr.rapidocr_python 指向已有 Python 环境." >&2
+  echo "==> 创建 RapidOCR venv 到 $VENV_DIR 并安装 rapidocr onnxruntime"
+  venv_ok=0
+  if command -v uv >/dev/null 2>&1; then
+    echo "    使用 uv"
+    if uv venv "$VENV_DIR" && uv pip install --python "$VENV_PY" rapidocr onnxruntime; then
+      venv_ok=1
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    echo "    使用 python3 -m venv"
+    if python3 -m venv "$VENV_DIR" && "$VENV_DIR/bin/pip" install rapidocr onnxruntime; then
+      venv_ok=1
+    fi
+  else
+    echo "警告: 未找到 uv 或 python3, 无法自动创建 RapidOCR venv." >&2
+  fi
+  if [ "$venv_ok" -eq 1 ] && [ -x "$VENV_PY" ]; then
+    echo "==> RapidOCR venv 已就绪: $VENV_PY"
+  else
+    echo "警告: RapidOCR venv 创建或依赖安装失败: $VENV_DIR" >&2
+    print_venv_manual_steps
+  fi
 fi
 
 echo "==> 安装完成"

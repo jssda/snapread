@@ -2,6 +2,8 @@
 
 验证日期：2026-12-22。工作树：`hermes-dsh-m0-m1-core-e4c5`。
 
+> 历史说明: 本记录验证时默认 RapidOCR 解释器仍指向借用的 `~/.local/share/gradia-capture/venv/bin/python`; 当前默认值已改为 snapread 自己的 `~/.local/share/snapread/venv/bin/python`, 由 `scripts/install.sh` 自动创建, 下文出现的 gradia-capture 路径仅反映当时环境。
+
 ## 构建与测试
 
 - `cargo fmt --check`：通过。

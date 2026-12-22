@@ -22,8 +22,8 @@ external_command = "satty --filename {in} --output-filename {out} --fullscreen"
 # rapidocr_py 调用 Python helper, llm 调用 OpenAI 兼容 vision 接口.
 engine = "rapidocr_py"
 # RapidOCR 使用的 Python 解释器路径, 支持 ~ 展开.
-# 默认复用 gradia-capture 的 venv; 若不存在可按 README 用 uv 创建.
-rapidocr_python = "~/.local/share/gradia-capture/venv/bin/python"
+# 默认使用 snapread 自己的 venv; scripts/install.sh 会在缺失时自动创建.
+rapidocr_python = "~/.local/share/snapread/venv/bin/python"
 # OCR helper 脚本路径, 由 scripts/install.sh 安装到这里.
 rapidocr_helper = "~/.local/share/snapread/ocr_helper.py"
 # RapidOCR 语言类型, 默认 ch (中英文).

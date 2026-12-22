@@ -315,7 +315,7 @@ impl Default for OcrConfig {
         Self {
             engine: OcrEngineKind::RapidOcrPy,
             order: vec![OcrEngineKind::RapidOcrPy, OcrEngineKind::Llm],
-            rapidocr_python: "~/.local/share/gradia-capture/venv/bin/python".into(),
+            rapidocr_python: "~/.local/share/snapread/venv/bin/python".into(),
             rapidocr_helper: "~/.local/share/snapread/ocr_helper.py".into(),
             lang: "ch".into(),
             timeout_ms: 20_000,
@@ -596,7 +596,7 @@ mod tests {
         assert_eq!(cfg.ocr.engine, OcrEngineKind::RapidOcrPy);
         assert_eq!(
             cfg.ocr.rapidocr_python,
-            "~/.local/share/gradia-capture/venv/bin/python"
+            "~/.local/share/snapread/venv/bin/python"
         );
         assert_eq!(
             cfg.ocr.rapidocr_helper,
