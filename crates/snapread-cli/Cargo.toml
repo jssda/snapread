@@ -13,6 +13,7 @@ snapread-core.workspace = true
 snapread-adapters.workspace = true
 snapread-panel.workspace = true
 snapread-annotate.workspace = true
+snapread-settings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
