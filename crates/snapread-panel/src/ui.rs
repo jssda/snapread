@@ -25,6 +25,7 @@ use snapread_core::traits::Panel;
 use snapread_core::{Result, SnapreadError};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Once};
@@ -377,6 +378,21 @@ fn selected_text(view: &TextView) -> Option<String> {
     }
 }
 
+fn settings_command(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .arg("settings")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn launch_settings_window() -> std::io::Result<std::process::Child> {
+    let exe = std::env::current_exe()?;
+    settings_command(&exe).spawn()
+}
+
 fn build_text_column(title: &str, text: &str) -> (GtkBox, TextView) {
     let column = GtkBox::new(Orientation::Vertical, 4);
     column.set_hexpand(true);
@@ -585,6 +601,7 @@ fn run_panel(
         build_engine_dropdown(&model.available_translate_engines, &model.translate_engine);
     let (lang_dropdown, lang_codes) = build_lang_dropdown(&model.target_langs, &model.target_lang);
     let rerun_button = Button::with_label(tr(panel.lang, "panel.rerun"));
+    let settings_button = Button::with_label(tr(panel.lang, "panel.settings"));
     controls.append(&Label::new(Some(tr(panel.lang, "panel.ocr_engine"))));
     controls.append(&ocr_dropdown);
     controls.append(&Label::new(Some(tr(panel.lang, "panel.translate_engine"))));
@@ -592,7 +609,17 @@ fn run_panel(
     controls.append(&Label::new(Some(tr(panel.lang, "panel.target_lang"))));
     controls.append(&lang_dropdown);
     controls.append(&rerun_button);
+    controls.append(&settings_button);
     root.append(&controls);
+
+    {
+        let lang = panel.lang;
+        settings_button.connect_clicked(move |_| {
+            if let Err(err) = launch_settings_window() {
+                eprintln!("{}: {err}", tr(lang, "panel.settings_failed"));
+            }
+        });
+    }
 
     let make_rerun: Rc<dyn Fn() -> RerunRequest> = {
         let ocr_dropdown = ocr_dropdown.clone();
@@ -934,4 +961,20 @@ fn run_panel(
     let result = outcome.borrow_mut().take().unwrap_or(PanelOutcome::Closed);
     window.destroy();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_command_spawns_detached_settings_subcommand() {
+        let command = settings_command(Path::new("/usr/bin/snapread"));
+        assert_eq!(command.get_program().to_string_lossy(), "/usr/bin/snapread");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["settings".to_string()]);
+    }
 }

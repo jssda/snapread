@@ -1,0 +1,10 @@
+[package]
+name = "snapread-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+snapread-core.workspace = true
+gtk4.workspace = true
+toml.workspace = true

@@ -999,6 +999,7 @@ dependencies = [
  "snapread-annotate",
  "snapread-core",
  "snapread-panel",
+ "snapread-settings",
 ]
 
 [[package]]
@@ -1019,6 +1020,15 @@ dependencies = [
  "serde",
  "serde_json",
  "snapread-core",
+]
+
+[[package]]
+name = "snapread-settings"
+version = "0.1.0"
+dependencies = [
+ "gtk4",
+ "snapread-core",
+ "toml 0.8.23",
 ]
 
 [[package]]

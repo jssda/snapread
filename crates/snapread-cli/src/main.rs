@@ -68,6 +68,8 @@ enum Command {
     Doctor,
     /// 配置定位与校验
     Config(ConfigArgs),
+    /// 打开图形化设置窗口
+    Settings,
     /// 无界面自检
     Selftest(SelftestArgs),
 }
@@ -146,6 +148,20 @@ fn run(cli: Cli) -> ExitCode {
         println!("{}", config::env_config_path().display());
         return ExitCode::Success;
     }
+    if let Command::Settings = &cli.command {
+        let config_path = config::env_config_path();
+        let lang = match config::load_from_path(&config_path) {
+            Ok(config) => Lang::detect(&config.general.lang, env_lang.as_deref()),
+            Err(_) => Lang::detect("", env_lang.as_deref()),
+        };
+        return match snapread_settings::run_settings(&config_path, lang) {
+            Ok(()) => ExitCode::Success,
+            Err(err) => {
+                eprintln!("{}: {}", tr(lang, "error.prefix"), err);
+                err.exit_code()
+            }
+        };
+    }
 
     let config_path = config::env_config_path();
     let config = match config::load_from_path(&config_path) {
@@ -186,6 +202,7 @@ fn run(cli: Cli) -> ExitCode {
             ConfigAction::Path => unreachable!("config path 已提前处理"),
             ConfigAction::Validate => cmd_config_validate(&config_path, &config, lang),
         },
+        Command::Settings => unreachable!("settings 已提前处理"),
         Command::Selftest(args) => cmd_selftest(args, &config, lang),
     };
 
@@ -1264,6 +1281,7 @@ fn cmd_doctor(config: &Config, lang: Lang) -> ExitCode {
             }
         )
     );
+    println!("{}", tr(lang, "doctor.settings_hint"));
 
     let dms_path = program_exists("dms");
     let grim_path = program_exists("grim");
