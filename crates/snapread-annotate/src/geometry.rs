@@ -376,6 +376,26 @@ mod tests {
     }
 
     #[test]
+    fn view_transform_maps_clicks_for_fractional_scale_and_offset() {
+        let view = ViewTransform::fit(1920.0, 1080.0, 2560.0, 1440.0);
+        assert!((view.scale - 0.75).abs() < 1e-9);
+        assert_eq!(view.offset, Point::new(0.0, 0.0));
+        let click = Point::new(960.0, 540.0);
+        let image = view.view_to_image(click);
+        assert!((image.x - 1280.0).abs() < 1e-6 && (image.y - 720.0).abs() < 1e-6);
+        let roundtrip = view.image_to_view(image);
+        assert!((roundtrip.x - click.x).abs() < 1e-6 && (roundtrip.y - click.y).abs() < 1e-6);
+
+        let letterboxed = ViewTransform::fit(1000.0, 1000.0, 1600.0, 800.0);
+        assert_eq!(letterboxed.scale, 0.625);
+        assert_eq!(letterboxed.offset, Point::new(0.0, 250.0));
+        assert_eq!(
+            letterboxed.view_to_image(Point::new(500.0, 500.0)),
+            Point::new(800.0, 400.0)
+        );
+    }
+
+    #[test]
     fn selection_drag_replaces_committed_and_ignores_tiny_drag() {
         let mut selection = SelectionModel::new(200.0, 100.0);
         assert!(selection.committed().is_none());

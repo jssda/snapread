@@ -18,6 +18,14 @@ pub fn load_png(path: &Path) -> Result<ImageSurface> {
         .map_err(|err| cairo_error(&format!("解码 PNG 失败: {}", path.display()), err))
 }
 
+/// 后台线程解码后把 surface 数据所有权移交给 GTK 主线程, 避免像素拷贝。
+pub fn load_png_transfer(path: &Path) -> Result<cairo::ImageSurfaceDataOwned> {
+    let surface = load_png(path)?;
+    surface
+        .take_data()
+        .map_err(|err| cairo_error("准备图片数据失败", err))
+}
+
 pub fn save_png(surface: &ImageSurface, path: &Path) -> Result<()> {
     ensure_parent_dir(path)?;
     let mut file = File::create(path)
@@ -390,5 +398,22 @@ mod tests {
         .unwrap();
         assert_eq!(output.width(), 120);
         assert_eq!(output.height(), 100);
+    }
+
+    #[test]
+    fn load_png_transfer_moves_surface_without_changing_pixels() {
+        let dir = test_dir("transfer");
+        let input_path = dir.join("input.png");
+        let input = make_input(40, 30);
+        save_png(&input, &input_path).unwrap();
+        let owned = load_png_transfer(&input_path).unwrap();
+        let surface = owned.into_inner();
+        assert_eq!(surface.width(), 40);
+        assert_eq!(surface.height(), 30);
+        let left = pixel(&surface, 0, 0);
+        assert_eq!((left.0, left.1, left.2), (255, 0, 0));
+        let right = pixel(&surface, 35, 0);
+        assert_eq!((right.0, right.1, right.2), (0, 255, 0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

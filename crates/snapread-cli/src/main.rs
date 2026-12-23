@@ -12,9 +12,10 @@ use snapread_adapters::ocr_rapidocr_py::RapidOcrEngine;
 use snapread_adapters::runner::program_exists;
 use snapread_adapters::translate_google::GoogleTranslate;
 use snapread_adapters::translate_llm::LlmTranslate;
-use snapread_annotate::{run_overlay, OverlayAction};
+use snapread_annotate::{run_overlay_with_loader_locked, OverlayAction, OverlayLock};
 use snapread_core::config::{
-    self, is_supported_target_lang, target_lang_options, Config, PanelBackend, TranslateEngineKind,
+    self, is_supported_target_lang, target_lang_options, AnnotateBackendKind, AnnotateStep,
+    CaptureBackendKind, Config, PanelBackend, TranslateEngineKind,
 };
 use snapread_core::i18n::{tr, Lang};
 use snapread_core::model::{
@@ -34,9 +35,10 @@ use snapread_core::{ExitCode, Result, SnapreadError};
 use snapread_panel::{resolve_backend, GtkPanel, ResolvedPanelBackend};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(
@@ -125,12 +127,17 @@ struct SelftestArgs {
 }
 
 fn main() {
+    let started = Instant::now();
     let cli = Cli::parse();
     let code = run(cli);
+    timing_log("cli.total", started.elapsed());
     std::process::exit(code.code());
 }
 
 fn run(cli: Cli) -> ExitCode {
+    let panel_mode = matches!(&cli.command, Command::Capture(args) if !args.json)
+        && !cli.no_panel
+        && !env_flag("SNAPREAD_NO_PANEL");
     let env_lang = std::env::var("LANG").ok();
     if let Command::Config(ConfigArgs {
         action: ConfigAction::Path,
@@ -145,6 +152,9 @@ fn run(cli: Cli) -> ExitCode {
         Ok(config) => config,
         Err(err) => {
             let lang = Lang::detect("", env_lang.as_deref());
+            if panel_mode {
+                report_panel_error(&err.to_string());
+            }
             if matches!(
                 cli.command,
                 Command::Config(ConfigArgs {
@@ -183,6 +193,9 @@ fn run(cli: Cli) -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{}: {}", tr(lang, "error.prefix"), err);
+            if panel_mode && !matches!(&err, SnapreadError::Canceled(_)) {
+                report_panel_error(&err.to_string());
+            }
             err.exit_code()
         }
     }
@@ -220,6 +233,75 @@ fn env_flag(name: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn timing_log(phase: &str, duration: std::time::Duration) {
+    if env_flag("SNAPREAD_TIMING") {
+        eprintln!(
+            "[snapread-timing] {phase}: {:.1}ms",
+            duration.as_secs_f64() * 1000.0
+        );
+    }
+}
+
+fn format_utc_timestamp(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        day_secs / 3_600,
+        (day_secs % 3_600) / 60,
+        day_secs % 60
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+fn write_last_error_file(path: &Path, timestamp: &str, message: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, format!("{timestamp} {message}\n"))
+}
+
+fn notify_panel_error(program: &str, message: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("snapread")
+        .arg(message)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn report_panel_error(message: &str) {
+    let path = config::env_state_path().with_file_name("last-error.log");
+    let timestamp = format_utc_timestamp(SystemTime::now());
+    if let Err(err) = write_last_error_file(&path, &timestamp, message) {
+        eprintln!("写入错误日志失败: {}: {err}", path.display());
+    }
+    let _ = notify_panel_error("notify-send", message);
 }
 
 fn build_ocr_engine_for(config: &Config, choice: OcrChoice) -> Box<dyn OcrEngine> {
@@ -275,6 +357,90 @@ impl CaptureProbes {
             CaptureKind::Portal => self.portal,
             CaptureKind::Grim => self.grim,
             CaptureKind::X11 => self.x11,
+        }
+    }
+}
+
+fn builtin_annotate_guaranteed(config: &Config, mode: CaptureMode) -> bool {
+    if !matches!(mode, CaptureMode::Region | CaptureMode::Draw) {
+        return false;
+    }
+    match config.annotate.backend {
+        AnnotateBackendKind::Builtin => true,
+        AnnotateBackendKind::Auto => {
+            matches!(config.annotate.order.first(), Some(AnnotateStep::Builtin))
+        }
+        _ => false,
+    }
+}
+
+fn probe_selected_capture(
+    configured: CaptureBackendKind,
+    dms: &DmsCapture,
+    portal: &PortalCapture,
+    grim: &GrimCapture,
+    x11: &X11Capture,
+) -> Result<(CaptureKind, Capabilities)> {
+    match configured {
+        CaptureBackendKind::Auto => {
+            let caps = dms.probe();
+            if caps.available {
+                return Ok((CaptureKind::Dms, caps));
+            }
+            let caps = portal.probe();
+            if caps.available {
+                return Ok((CaptureKind::Portal, caps));
+            }
+            let caps = grim.probe();
+            if caps.available {
+                return Ok((CaptureKind::Grim, caps));
+            }
+            let caps = x11.probe();
+            if caps.available {
+                return Ok((CaptureKind::X11, caps));
+            }
+            let _ = resolve_capture(configured, CaptureAvailability::default())?;
+            unreachable!("无可用 capture 后端时 resolve_capture 必须返回错误")
+        }
+        CaptureBackendKind::Dms => {
+            let caps = dms.probe();
+            let availability = CaptureAvailability {
+                dms: caps.available,
+                ..CaptureAvailability::default()
+            };
+            let kind = resolve_capture(configured, availability)?;
+            Ok((kind, caps))
+        }
+        CaptureBackendKind::Portal => {
+            let caps = portal.probe();
+            let availability = CaptureAvailability {
+                portal: caps.available,
+                ..CaptureAvailability::default()
+            };
+            let kind = resolve_capture(configured, availability)?;
+            Ok((kind, caps))
+        }
+        CaptureBackendKind::Grim => {
+            let caps = grim.probe();
+            let availability = CaptureAvailability {
+                grim: caps.available,
+                ..CaptureAvailability::default()
+            };
+            let kind = resolve_capture(configured, availability)?;
+            Ok((kind, caps))
+        }
+        CaptureBackendKind::X11 => {
+            let caps = x11.probe();
+            let availability = CaptureAvailability {
+                x11: caps.available,
+                ..CaptureAvailability::default()
+            };
+            let kind = resolve_capture(configured, availability)?;
+            Ok((kind, caps))
+        }
+        CaptureBackendKind::Gnome | CaptureBackendKind::Macos | CaptureBackendKind::Win => {
+            let _ = resolve_capture(configured, CaptureAvailability::default())?;
+            unreachable!("尚未实现的 capture 后端必须返回错误")
         }
     }
 }
@@ -346,6 +512,7 @@ fn resolve_panel_for_config(backend: PanelBackend) -> Result<ResolvedPanelBacken
 struct CliPanelJobRunner {
     config: Config,
     final_failed: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl PanelJobRunner for CliPanelJobRunner {
@@ -353,10 +520,11 @@ impl PanelJobRunner for CliPanelJobRunner {
         match job.plan {
             RerunPlan::OcrOnly => {
                 let Some(ocr_choice) = parse_ocr_choice(&job.ocr_engine) else {
-                    updates.send(PanelUpdate::Failed {
-                        stage: PanelStage::Ocr,
-                        error: format!("未知 OCR 引擎: {}", job.ocr_engine),
-                    });
+                    self.fail(
+                        updates,
+                        PanelStage::Ocr,
+                        format!("未知 OCR 引擎: {}", job.ocr_engine),
+                    );
                     self.final_failed.store(true, Ordering::SeqCst);
                     return;
                 };
@@ -364,18 +532,20 @@ impl PanelJobRunner for CliPanelJobRunner {
             }
             RerunPlan::TranslateOnly | RerunPlan::OcrAndTranslate => {
                 let Some(translate_choice) = parse_translate_choice(&job.translate_engine) else {
-                    updates.send(PanelUpdate::Failed {
-                        stage: PanelStage::Translate,
-                        error: format!("未知翻译引擎: {}", job.translate_engine),
-                    });
+                    self.fail(
+                        updates,
+                        PanelStage::Translate,
+                        format!("未知翻译引擎: {}", job.translate_engine),
+                    );
                     self.final_failed.store(true, Ordering::SeqCst);
                     return;
                 };
                 if !is_supported_target_lang(&job.target_lang) {
-                    updates.send(PanelUpdate::Failed {
-                        stage: PanelStage::Translate,
-                        error: format!("不支持的目标语言 {}", job.target_lang),
-                    });
+                    self.fail(
+                        updates,
+                        PanelStage::Translate,
+                        format!("不支持的目标语言 {}", job.target_lang),
+                    );
                     self.final_failed.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -385,10 +555,11 @@ impl PanelJobRunner for CliPanelJobRunner {
                     }
                     RerunPlan::OcrAndTranslate => {
                         let Some(ocr_choice) = parse_ocr_choice(&job.ocr_engine) else {
-                            updates.send(PanelUpdate::Failed {
-                                stage: PanelStage::Ocr,
-                                error: format!("未知 OCR 引擎: {}", job.ocr_engine),
-                            });
+                            self.fail(
+                                updates,
+                                PanelStage::Ocr,
+                                format!("未知 OCR 引擎: {}", job.ocr_engine),
+                            );
                             self.final_failed.store(true, Ordering::SeqCst);
                             return;
                         };
@@ -402,6 +573,11 @@ impl PanelJobRunner for CliPanelJobRunner {
 }
 
 impl CliPanelJobRunner {
+    fn fail(&self, updates: &PanelUpdateSender, stage: PanelStage, error: String) {
+        *self.last_error.lock().unwrap() = Some(error.clone());
+        updates.send(PanelUpdate::Failed { stage, error });
+    }
+
     fn run_ocr_only(&self, job: &PanelJob, ocr_choice: OcrChoice, updates: &PanelUpdateSender) {
         updates.send(PanelUpdate::Started {
             stage: PanelStage::Ocr,
@@ -415,10 +591,7 @@ impl CliPanelJobRunner {
                 self.final_failed.store(false, Ordering::SeqCst);
             }
             Err(err) => {
-                updates.send(PanelUpdate::Failed {
-                    stage: PanelStage::Ocr,
-                    error: err.message(),
-                });
+                self.fail(updates, PanelStage::Ocr, err.message());
                 self.final_failed.store(true, Ordering::SeqCst);
             }
         }
@@ -432,10 +605,11 @@ impl CliPanelJobRunner {
     ) {
         let original = job.original.clone().unwrap_or_default();
         if original.trim().is_empty() {
-            updates.send(PanelUpdate::Failed {
-                stage: PanelStage::Translate,
-                error: snapread_core::pipeline::empty_text_error().message(),
-            });
+            self.fail(
+                updates,
+                PanelStage::Translate,
+                snapread_core::pipeline::empty_text_error().message(),
+            );
             self.final_failed.store(true, Ordering::SeqCst);
             return;
         }
@@ -455,10 +629,7 @@ impl CliPanelJobRunner {
                 self.final_failed.store(false, Ordering::SeqCst);
             }
             Err(err) => {
-                updates.send(PanelUpdate::Failed {
-                    stage: PanelStage::Translate,
-                    error: err.message(),
-                });
+                self.fail(updates, PanelStage::Translate, err.message());
                 self.final_failed.store(true, Ordering::SeqCst);
             }
         }
@@ -496,10 +667,7 @@ impl CliPanelJobRunner {
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    updates.send(PanelUpdate::Failed {
-                        stage: PanelStage::Ocr,
-                        error: err.message(),
-                    });
+                    self.fail(updates, PanelStage::Ocr, err.message());
                     self.final_failed.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -508,10 +676,7 @@ impl CliPanelJobRunner {
         let ocr_result = match ocr.recognize(&job.image) {
             Ok(result) => result,
             Err(err) => {
-                updates.send(PanelUpdate::Failed {
-                    stage: PanelStage::Ocr,
-                    error: err.message(),
-                });
+                self.fail(updates, PanelStage::Ocr, err.message());
                 self.final_failed.store(true, Ordering::SeqCst);
                 return;
             }
@@ -534,10 +699,7 @@ impl CliPanelJobRunner {
                 self.final_failed.store(false, Ordering::SeqCst);
             }
             Err(err) => {
-                updates.send(PanelUpdate::Failed {
-                    stage: PanelStage::Translate,
-                    error: err.message(),
-                });
+                self.fail(updates, PanelStage::Translate, err.message());
                 self.final_failed.store(true, Ordering::SeqCst);
             }
         }
@@ -590,10 +752,11 @@ fn print_capture_output(output: &PipelineOutput, json: bool, lang: Lang) -> Resu
 }
 
 fn run_builtin_capture(
-    capture: &dyn CaptureBackend,
+    capture: Box<dyn CaptureBackend>,
     out_dir: &Path,
     filename: &str,
     lang: Lang,
+    lock: OverlayLock,
 ) -> Result<(CaptureOutput, OverlayAction)> {
     let stamp = now_millis();
     std::fs::create_dir_all(out_dir).map_err(|err| {
@@ -603,22 +766,21 @@ fn run_builtin_capture(
     std::fs::create_dir_all(&temp_dir).map_err(|err| {
         SnapreadError::io(format!("创建临时目录失败: {}", temp_dir.display()), err)
     })?;
-    let request = CaptureRequest {
-        mode: CaptureMode::Full,
-        dir: temp_dir.clone(),
-        filename: "full.png".into(),
-        annotate: false,
-    };
-    let full = match capture.capture(&request) {
-        Ok(output) => output,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&temp_dir);
-            return Err(err);
-        }
-    };
     let output_path = out_dir.join(filename);
     let action_path = temp_dir.join("action.txt");
-    let result = run_overlay(&full.path, &output_path, &action_path, lang.code());
+    let capture_dir = temp_dir.clone();
+    let loader = move || -> Result<PathBuf> {
+        let request = CaptureRequest {
+            mode: CaptureMode::Full,
+            dir: capture_dir,
+            filename: "full.png".into(),
+            annotate: false,
+        };
+        let output = capture.capture(&request)?;
+        Ok(output.path)
+    };
+    let result =
+        run_overlay_with_loader_locked(loader, &output_path, &action_path, lang.code(), lock);
     let _ = std::fs::remove_dir_all(&temp_dir);
     let action = result?;
     match action {
@@ -634,6 +796,7 @@ fn run_builtin_capture(
 }
 
 fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -> Result<ExitCode> {
+    let cmd_started = Instant::now();
     let mode = CaptureMode::parse(&args.mode)?;
     let target_lang = args
         .to
@@ -645,18 +808,34 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         )));
     }
 
+    let mut held_lock: Option<OverlayLock> = None;
+    if builtin_annotate_guaranteed(config, mode) {
+        let lock_started = Instant::now();
+        match OverlayLock::acquire_default()? {
+            Some(lock) => {
+                held_lock = Some(lock);
+                timing_log("cli.lock_early", lock_started.elapsed());
+            }
+            None => {
+                timing_log("cli.lock_busy", lock_started.elapsed());
+                return Ok(ExitCode::Success);
+            }
+        }
+    }
+
+    let probe_started = Instant::now();
     let dms_backend = DmsCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
     let portal_backend = PortalCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
     let grim_backend = GrimCapture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
     let x11_backend = X11Capture::new(DEFAULT_CAPTURE_TIMEOUT_MS);
-    let probes = CaptureProbes {
-        dms: dms_backend.probe(),
-        portal: portal_backend.probe(),
-        grim: grim_backend.probe(),
-        x11: x11_backend.probe(),
-    };
-    let capture_kind = resolve_capture(config.capture.backend, probes.availability())?;
-    let selected_caps = probes.caps_for(capture_kind);
+    let (capture_kind, selected_caps) = probe_selected_capture(
+        config.capture.backend,
+        &dms_backend,
+        &portal_backend,
+        &grim_backend,
+        &x11_backend,
+    )?;
+    timing_log("cli.probes", probe_started.elapsed());
     let capture_backend: Box<dyn CaptureBackend> = match capture_kind {
         CaptureKind::Dms => Box::new(dms_backend),
         CaptureKind::Portal => Box::new(portal_backend),
@@ -679,6 +858,19 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         && !matches!(mode, CaptureMode::Region | CaptureMode::Draw)
     {
         annotate_choice = AnnotateChoice::None;
+    }
+    if annotate_choice == AnnotateChoice::Builtin && held_lock.is_none() {
+        let lock_started = Instant::now();
+        match OverlayLock::acquire_default()? {
+            Some(lock) => {
+                held_lock = Some(lock);
+                timing_log("cli.lock", lock_started.elapsed());
+            }
+            None => {
+                timing_log("cli.lock_busy", lock_started.elapsed());
+                return Ok(ExitCode::Success);
+            }
+        }
     }
     let annotate_backend: Option<Box<dyn AnnotateBackend>> = match annotate_choice {
         AnnotateChoice::Host | AnnotateChoice::Builtin => None,
@@ -719,8 +911,15 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
     };
 
     let pipeline_started = std::time::Instant::now();
+    timing_log("cli.setup", cmd_started.elapsed());
     let (capture, action) = if annotate_choice == AnnotateChoice::Builtin {
-        run_builtin_capture(capture_backend.as_ref(), &out_dir, &filename, lang)?
+        let lock = held_lock
+            .take()
+            .ok_or_else(|| SnapreadError::Backend("覆盖层单实例锁未获取".into()))?;
+        let overlay_started = Instant::now();
+        let result = run_builtin_capture(capture_backend, &out_dir, &filename, lang, lock);
+        timing_log("cli.overlay_total", overlay_started.elapsed());
+        result?
     } else {
         let capture_request = CaptureRequest {
             mode,
@@ -748,9 +947,11 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
             config,
         );
         let final_failed = Arc::new(AtomicBool::new(false));
+        let last_panel_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let runner = Arc::new(CliPanelJobRunner {
             config: config.clone(),
             final_failed: final_failed.clone(),
+            last_error: last_panel_error.clone(),
         });
         let (update_tx, update_rx) = panel_update_channel();
         let worker: Arc<dyn PanelWorker> = Arc::new(ThreadPanelWorker::new(runner, update_tx));
@@ -774,11 +975,16 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
         let panel_result = panel.show_live(&model, &capture.path, update_rx, worker);
         match panel_result {
             Ok(_) => {
-                return Ok(if final_failed.load(Ordering::SeqCst) {
-                    ExitCode::Failure
-                } else {
-                    ExitCode::Success
-                });
+                if final_failed.load(Ordering::SeqCst) {
+                    let message = last_panel_error
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| "面板任务失败".into());
+                    report_panel_error(&message);
+                    return Ok(ExitCode::Failure);
+                }
+                return Ok(ExitCode::Success);
             }
             Err(err) if config.panel.backend == PanelBackend::Auto => {
                 eprintln!("{}: {} (panel fallback)", tr(lang, "error.prefix"), err);
@@ -808,11 +1014,11 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
                     total_ms: started.elapsed().as_millis() as u64,
                 };
                 print_capture_output(&output, args.json, lang)?;
-                return Ok(if output.translation_error.is_some() {
-                    ExitCode::Failure
-                } else {
-                    ExitCode::Success
-                });
+                if let Some(error) = output.translation_error.as_deref() {
+                    report_panel_error(error);
+                    return Ok(ExitCode::Failure);
+                }
+                return Ok(ExitCode::Success);
             }
             Err(err) => return Err(err),
         }
@@ -848,7 +1054,10 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
 
     print_capture_output(&output, args.json, lang)?;
 
-    if output.translation_error.is_some() {
+    if let Some(error) = output.translation_error.as_deref() {
+        if use_panel {
+            report_panel_error(error);
+        }
         return Ok(ExitCode::Failure);
     }
     Ok(ExitCode::Success)
@@ -954,6 +1163,9 @@ fn cmd_annotate(args: AnnotateArgs, config: &Config, lang: Lang) -> Result<ExitC
                     args.input.display()
                 )));
             }
+            let Some(lock) = OverlayLock::acquire_default()? else {
+                return Ok(ExitCode::Success);
+            };
             let stamp = now_millis();
             let parent = args
                 .output
@@ -967,7 +1179,15 @@ fn cmd_annotate(args: AnnotateArgs, config: &Config, lang: Lang) -> Result<ExitC
                 SnapreadError::io(format!("创建临时目录失败: {}", temp_dir.display()), err)
             })?;
             let action_file = temp_dir.join("action.txt");
-            let result = run_overlay(&args.input, &args.output, &action_file, lang.code());
+            let input = args.input.clone();
+            let loader = move || Ok(input);
+            let result = run_overlay_with_loader_locked(
+                loader,
+                &args.output,
+                &action_file,
+                lang.code(),
+                lock,
+            );
             let _ = std::fs::remove_dir_all(&temp_dir);
             match result? {
                 OverlayAction::Canceled => {
@@ -1260,9 +1480,11 @@ mod tests {
     fn panel_job_runner_reports_failures_without_network() {
         let config = Config::default();
         let final_failed = Arc::new(AtomicBool::new(false));
+        let last_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let runner = CliPanelJobRunner {
             config,
             final_failed: final_failed.clone(),
+            last_error: last_error.clone(),
         };
         let (tx, rx) = panel_update_channel();
         let sender = PanelUpdateSender::new(tx);
@@ -1349,6 +1571,7 @@ mod tests {
         assert!(final_failed.load(Ordering::SeqCst));
         assert_eq!(parse_ocr_choice("bogus"), None);
         assert_eq!(parse_translate_choice("bogus"), None);
+        assert!(last_error.lock().unwrap().is_some());
     }
 
     #[test]
@@ -1356,5 +1579,59 @@ mod tests {
         assert!(!OverlayAction::OcrOnly.should_translate());
         assert!(OverlayAction::OcrAndTranslate.should_translate());
         assert!(!OverlayAction::Canceled.should_translate());
+    }
+
+    #[test]
+    fn builtin_annotate_guaranteed_matches_default_order() {
+        let config = Config::default();
+        assert!(builtin_annotate_guaranteed(&config, CaptureMode::Region));
+        assert!(builtin_annotate_guaranteed(&config, CaptureMode::Draw));
+        assert!(!builtin_annotate_guaranteed(&config, CaptureMode::Full));
+
+        let mut explicit = Config::default();
+        explicit.annotate.backend = AnnotateBackendKind::Builtin;
+        assert!(builtin_annotate_guaranteed(&explicit, CaptureMode::Region));
+
+        let mut host_first = Config::default();
+        host_first.annotate.order = vec![AnnotateStep::Host, AnnotateStep::Builtin];
+        assert!(!builtin_annotate_guaranteed(
+            &host_first,
+            CaptureMode::Region
+        ));
+
+        let mut host = Config::default();
+        host.annotate.backend = AnnotateBackendKind::Host;
+        assert!(!builtin_annotate_guaranteed(&host, CaptureMode::Region));
+        let mut none = Config::default();
+        none.annotate.backend = AnnotateBackendKind::None;
+        assert!(!builtin_annotate_guaranteed(&none, CaptureMode::Region));
+    }
+
+    #[test]
+    fn utc_timestamp_formats_known_instants() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert_eq!(format_utc_timestamp(epoch), "1970-01-01T00:00:00Z");
+        let known = epoch + std::time::Duration::from_secs(1_700_000_000);
+        assert_eq!(format_utc_timestamp(known), "2023-11-14T22:13:20Z");
+        let leap = epoch + std::time::Duration::from_secs(951_782_400);
+        assert_eq!(format_utc_timestamp(leap), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn last_error_log_writes_timestamp_and_message_and_notify_ignores_missing_binary() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("cli-error-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("last-error.log");
+        write_last_error_file(&path, "2026-12-23T09:00:00Z", "后端错误: boom").unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("2026-12-23T09:00:00Z"));
+        assert!(content.contains("后端错误: boom"));
+        assert!(!notify_panel_error(
+            "snapread-no-such-notify-send-xyz",
+            "boom"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
