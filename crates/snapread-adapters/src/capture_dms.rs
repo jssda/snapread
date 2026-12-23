@@ -15,13 +15,127 @@ pub const DEFAULT_FILE_WAIT_MS: u64 = 2_000;
 pub fn wait_for_output(path: &Path, wait_ms: u64) -> bool {
     let started = std::time::Instant::now();
     loop {
-        if path.exists() {
+        if file_ready(path) {
             return true;
         }
         if started.elapsed().as_millis() as u64 >= wait_ms {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn file_ready(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayState {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+/// DMS 2.2 的 `dms screenshot draw` 由常驻 DMS shell 承载：CLI 只负责把请求交给守护进程就
+/// 立即返回（退出码 0），遮罩（layer-shell namespace `dms:screenshot-markup`）由守护进程持有，
+/// 用户在遮罩里确认后守护进程再调 `dms screenshot finish` 写文件。DMS 没有查询遮罩状态的 IPC
+/// （`screenshot getSurfaces` 返回的是 popout 表面），这里用 `hyprctl layers -j` 看遮罩是否还在。
+fn overlay_state(runner: &dyn CommandRunner) -> OverlayState {
+    let spec = CommandSpec::new("hyprctl", vec!["layers".into(), "-j".into()], 2_000);
+    let Ok(output) = runner.run(&spec) else {
+        return OverlayState::Unknown;
+    };
+    if !output.success() {
+        return OverlayState::Unknown;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&output.stdout) else {
+        return OverlayState::Unknown;
+    };
+    let Some(monitors) = value.as_object() else {
+        return OverlayState::Unknown;
+    };
+    let mut active = false;
+    for monitor in monitors.values() {
+        let Some(levels) = monitor.get("levels").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for layers in levels.values().filter_map(|v| v.as_array()) {
+            for layer in layers {
+                if let Some(namespace) = layer.get("namespace").and_then(|v| v.as_str()) {
+                    if namespace.contains("screenshot") || namespace.contains("markup") {
+                        active = true;
+                    }
+                }
+            }
+        }
+    }
+    if active {
+        OverlayState::Active
+    } else {
+        OverlayState::Inactive
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsyncWait {
+    File,
+    Canceled,
+    Timeout,
+}
+
+/// 等待 DMS 异步遮罩的结果：文件出现为成功；遮罩消失且无文件为取消；超时为失败。
+fn wait_for_overlay_output(
+    path: &Path,
+    timeout_ms: u64,
+    file_wait_ms: u64,
+    runner: &dyn CommandRunner,
+) -> AsyncWait {
+    const POLL_MS: u64 = 120;
+    const INITIAL_GRACE_MS: u64 = 800;
+    const CANCEL_GRACE_MS: u64 = 400;
+    let started = std::time::Instant::now();
+    let mut seen_active = false;
+    loop {
+        if file_ready(path) {
+            return AsyncWait::File;
+        }
+        let state = overlay_state(runner);
+        if state == OverlayState::Active {
+            seen_active = true;
+            break;
+        }
+        if state == OverlayState::Unknown
+            || started.elapsed().as_millis() as u64 >= INITIAL_GRACE_MS
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
+    }
+    if !seen_active {
+        // 同步路径（无 DMS shell 回退或普通模式）：进程退出后文件应很快落盘。
+        return if wait_for_output(path, file_wait_ms) {
+            AsyncWait::File
+        } else {
+            AsyncWait::Canceled
+        };
+    }
+    loop {
+        if file_ready(path) {
+            return AsyncWait::File;
+        }
+        if overlay_state(runner) == OverlayState::Inactive {
+            return if wait_for_output(path, CANCEL_GRACE_MS) {
+                AsyncWait::File
+            } else {
+                AsyncWait::Canceled
+            };
+        }
+        if started.elapsed().as_millis() as u64 >= timeout_ms {
+            return AsyncWait::Timeout;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(POLL_MS));
     }
 }
 
@@ -130,13 +244,27 @@ impl CaptureBackend for DmsCapture {
             )));
         }
         let out_path = req.dir.join(&req.filename);
-        // dms screenshot draw 的进程退出可能比文件落盘早约 10ms，且 Esc 取消也是退出码 0；
-        // 因此成功与否以“短时间内文件出现”为准，而不是退出码。
-        if !wait_for_output(&out_path, self.file_wait_ms) {
-            return Err(SnapreadError::Canceled(format!(
-                "dms screenshot 未生成文件（退出码 {:?}）",
-                output.status_code
-            )));
+        // 成功与否以文件是否出现为准，而不是退出码：DMS shell 异步遮罩的 CLI 立即返回 0，
+        // Esc 取消同样是 0；同步回退路径下进程退出后文件也可能稍晚落盘。
+        match wait_for_overlay_output(
+            &out_path,
+            self.timeout_ms,
+            self.file_wait_ms,
+            self.runner.as_ref(),
+        ) {
+            AsyncWait::File => {}
+            AsyncWait::Canceled => {
+                return Err(SnapreadError::Canceled(format!(
+                    "dms screenshot 未生成文件（退出码 {:?}）",
+                    output.status_code
+                )));
+            }
+            AsyncWait::Timeout => {
+                return Err(SnapreadError::Timeout(format!(
+                    "dms screenshot 超时（{} ms）",
+                    self.timeout_ms
+                )));
+            }
         }
         if output.status_code != Some(0) {
             let detail = if !output.stderr.trim().is_empty() {
@@ -373,6 +501,78 @@ mod tests {
             .capture(&request(dir.clone(), CaptureMode::Region, true))
             .unwrap();
         assert!(result.annotated);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    struct AsyncStubRunner {
+        calls: Arc<Mutex<Vec<CommandSpec>>>,
+        surfaces_calls: Arc<AtomicUsize>,
+        active_calls: usize,
+    }
+
+    impl CommandRunner for AsyncStubRunner {
+        fn run(&self, spec: &CommandSpec) -> Result<ProcessOutput> {
+            self.calls.lock().unwrap().push(spec.clone());
+            if spec.program == "hyprctl" {
+                let n = self.surfaces_calls.fetch_add(1, Ordering::SeqCst);
+                let stdout = if n < self.active_calls {
+                    r#"{"HDMI-A-1":{"levels":{"2":[{"namespace":"dms:screenshot-markup"}]}}}"#
+                } else {
+                    r#"{"HDMI-A-1":{"levels":{"0":[{"namespace":"dms:bar"}]}}}"#
+                };
+                return Ok(ProcessOutput {
+                    status_code: Some(0),
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                });
+            }
+            // dms screenshot draw: DMS shell 接管，CLI 立即返回 0，文件稍后由守护进程写入。
+            Ok(ProcessOutput {
+                status_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+            })
+        }
+    }
+
+    #[test]
+    fn async_overlay_waits_for_file_from_dms_shell() {
+        let dir = test_dir("dms-async-ok");
+        let out = dir.join("probe.png");
+        let writer = out.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::fs::write(writer, b"png").unwrap();
+        });
+        let runner = AsyncStubRunner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            surfaces_calls: Arc::new(AtomicUsize::new(0)),
+            active_calls: 100,
+        };
+        let backend = DmsCapture::with_runner(5_000, Box::new(runner));
+        let result = backend
+            .capture(&request(dir.clone(), CaptureMode::Region, true))
+            .unwrap();
+        assert_eq!(result.path, out);
+        assert!(result.annotated);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn async_overlay_dismiss_without_file_maps_to_canceled() {
+        let dir = test_dir("dms-async-cancel");
+        let runner = AsyncStubRunner {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            surfaces_calls: Arc::new(AtomicUsize::new(0)),
+            active_calls: 2,
+        };
+        let backend = DmsCapture::with_runner(5_000, Box::new(runner));
+        let err = backend
+            .capture(&request(dir.clone(), CaptureMode::Region, true))
+            .unwrap_err();
+        assert_eq!(err.exit_code(), snapread_core::ExitCode::Canceled);
         let _ = std::fs::remove_dir_all(dir);
     }
 
