@@ -813,8 +813,14 @@ api_key_env = "K"
         let snake = Config::from_toml_str("[panel]\nbackend = \"gtk_layer\"\n").unwrap();
         assert_eq!(snake.panel.backend, PanelBackend::GtkLayer);
         assert_eq!(snake.panel.backend.as_str(), "gtk_layer");
+        let layer_kebab = Config::from_toml_str("[panel]\nbackend = \"gtk-layer\"\n").unwrap();
+        assert_eq!(layer_kebab.panel.backend, PanelBackend::GtkLayer);
+        let window_snake = Config::from_toml_str("[panel]\nbackend = \"gtk_window\"\n").unwrap();
+        assert_eq!(window_snake.panel.backend, PanelBackend::GtkWindow);
         let kebab = Config::from_toml_str("[panel]\nbackend = \"gtk-window\"\n").unwrap();
         assert_eq!(kebab.panel.backend, PanelBackend::GtkWindow);
+        let auto = Config::from_toml_str("[panel]\nbackend = \"auto\"\n").unwrap();
+        assert_eq!(auto.panel.backend, PanelBackend::Auto);
         let none = Config::from_toml_str("[panel]\nbackend = \"none\"\n").unwrap();
         assert_eq!(none.panel.backend, PanelBackend::None);
         assert!(Config::from_toml_str("[panel]\nbackend = \"bogus\"\n").is_err());

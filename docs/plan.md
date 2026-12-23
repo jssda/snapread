@@ -154,10 +154,10 @@ OCR 输入 = 标注阶段输出的图（标注了就是标注后，没标注就�
 
 ## 结果面板
 
-- `panel-gtk-layer`（wlroots：layer-shell + margin 拖动 + 位置记忆）；`panel-gtk-window`（其他：普通浮动窗，位置记忆降级为居中）。
+- 默认 `panel.backend = auto` 选择 `panel-gtk-window`（普通 xdg-shell 顶层浮动窗，拖动/浮动/焦点/位置交给合成器，只记忆宽高）；`panel-gtk-layer`（显式 `gtk-layer`：wlroots layer-shell + 绝对指针 1:1 margin 拖动 + 位置记忆）保留。
 - 标题栏可拖动；顶部：OCR 引擎下拉、翻译引擎下拉、目标语言下拉、重新识别；
   正文左右两个独立滚动的可选中文本视图（原文/译文）；底部：复制原文、复制译文；加载指示；错误条。
-- Ctrl+C 复制选中；Esc 关闭；自动复制按配置；位置尺寸存 `state.json`。
+- Ctrl+C 复制选中；Esc 关闭；自动复制按配置；尺寸存 `state.json`（普通窗口不再记忆位置）。
 - 主题读 DMS 生成的 `~/.config/gtk-4.0/dank-colors.css`，缺失用默认。
 - i18n：内置 zh_CN + en。
 
