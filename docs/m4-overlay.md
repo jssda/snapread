@@ -1,5 +1,8 @@
 # M4 自研标注覆盖层实现记录
 
+后续修复 (单实例锁、启动并行化与计时、IME 输入小窗、面板模式错误日志) 见
+`docs/m4-overlay-fixes.md`; 本文保留 M4 初始实现记录。
+
 ## 背景
 
 `snapread capture region` 默认走 DMS 宿主标注时, 进入的是 DMS 内置 QML draw 覆盖层,
