@@ -302,6 +302,25 @@ fn write_last_error_file(path: &Path, timestamp: &str, message: &str) -> std::io
 
 fn notify_panel_error(program: &str, message: &str) -> bool {
     std::process::Command::new(program)
+        .arg("-a")
+        .arg("snapread")
+        .arg("snapread")
+        .arg(message)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+/// 键位启动时先发一条短暂通知，让用户知道 OCR 已经开始而不是干等面板弹出。
+fn notify_panel_start(program: &str, message: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("-a")
+        .arg("snapread")
+        .arg("-t")
+        .arg("4000")
         .arg("snapread")
         .arg(message)
         .stdin(Stdio::null())
@@ -987,6 +1006,7 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
                 target_lang.clone(),
             )
         };
+        let _ = notify_panel_start("notify-send", &tr(lang, "notify.ocr_started"));
         worker.start(job);
         let panel = GtkPanel::new(&config.panel, lang);
         let panel_result = panel.show_live(&model, &capture.path, update_rx, worker);
@@ -1005,6 +1025,7 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
             }
             Err(err) if config.panel.backend == PanelBackend::Auto => {
                 eprintln!("{}: {} (panel fallback)", tr(lang, "error.prefix"), err);
+                report_panel_error(&format!("{}: {err}", tr(lang, "notify.panel_failed")));
                 let started = std::time::Instant::now();
                 let ocr_engine = build_ocr_engine_for(config, ocr_choice);
                 let translator = build_translate_engine(config, translate_choice);
