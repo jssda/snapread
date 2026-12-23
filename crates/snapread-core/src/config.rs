@@ -247,6 +247,8 @@ pub struct LlmConfig {
     pub proxy_mode: ProxyMode,
     pub proxy: String,
     pub timeout_ms: u64,
+    pub max_tokens: u32,
+    pub disable_thinking: bool,
 }
 
 impl Default for LlmConfig {
@@ -259,6 +261,8 @@ impl Default for LlmConfig {
             proxy_mode: ProxyMode::System,
             proxy: String::new(),
             timeout_ms: 60_000,
+            max_tokens: 4096,
+            disable_thinking: false,
         }
     }
 }
@@ -273,6 +277,8 @@ pub struct LlmOverride {
     pub proxy_mode: Option<ProxyMode>,
     pub proxy: Option<String>,
     pub timeout_ms: Option<u64>,
+    pub max_tokens: Option<u32>,
+    pub disable_thinking: Option<bool>,
 }
 
 impl LlmOverride {
@@ -294,6 +300,8 @@ impl LlmOverride {
             proxy_mode: self.proxy_mode.unwrap_or(base.proxy_mode),
             proxy: self.proxy.clone().unwrap_or_else(|| base.proxy.clone()),
             timeout_ms: self.timeout_ms.unwrap_or(base.timeout_ms),
+            max_tokens: self.max_tokens.unwrap_or(base.max_tokens),
+            disable_thinking: self.disable_thinking.unwrap_or(base.disable_thinking),
         }
     }
 }
@@ -434,6 +442,11 @@ impl Config {
         if self.ocr.llm.timeout_ms == 0 {
             return Err(crate::SnapreadError::Config(
                 "ocr.llm.timeout_ms 必须大于 0".into(),
+            ));
+        }
+        if self.ocr.llm.max_tokens == 0 {
+            return Err(crate::SnapreadError::Config(
+                "ocr.llm.max_tokens 必须大于 0".into(),
             ));
         }
         if self.translate.google.timeout_ms == 0 {

@@ -93,10 +93,10 @@ impl LlmTranslate {
     }
 
     pub fn build_body(&self, text: &str, target_lang: &str) -> Value {
-        json!({
+        let mut body = json!({
             "model": self.config.model,
             "temperature": 0,
-            "max_tokens": 2048,
+            "max_tokens": self.config.max_tokens,
             "messages": [
                 {
                     "role": "system",
@@ -106,7 +106,11 @@ impl LlmTranslate {
                 },
                 {"role": "user", "content": text}
             ]
-        })
+        });
+        if self.config.disable_thinking {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        body
     }
 }
 
@@ -159,6 +163,8 @@ mod tests {
             proxy_mode: ProxyMode::Direct,
             proxy: String::new(),
             timeout_ms: 5000,
+            max_tokens: 4096,
+            disable_thinking: false,
         }
     }
 
@@ -204,6 +210,7 @@ mod tests {
             proxy_mode: ProxyMode::Direct,
             proxy: String::new(),
             timeout_ms: 1000,
+            ..Default::default()
         };
         let engine = LlmTranslate::new(cfg);
         let err = engine

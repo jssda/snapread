@@ -220,6 +220,8 @@ pub struct SettingsForm {
     pub annotate_external_command: String,
     pub ocr_order: Vec<OcrEngineKind>,
     pub ocr_llm_timeout_ms: u64,
+    pub ocr_llm_max_tokens: u32,
+    pub ocr_llm_disable_thinking: bool,
     pub google_timeout_ms: u64,
     pub translate_llm_timeout_ms: Option<u64>,
 }
@@ -272,6 +274,8 @@ impl SettingsForm {
             annotate_external_command: config.annotate.external_command.clone(),
             ocr_order: config.ocr.order.clone(),
             ocr_llm_timeout_ms: config.ocr.llm.timeout_ms,
+            ocr_llm_max_tokens: config.ocr.llm.max_tokens,
+            ocr_llm_disable_thinking: config.ocr.llm.disable_thinking,
             google_timeout_ms: config.translate.google.timeout_ms,
             translate_llm_timeout_ms: config.translate.llm.timeout_ms,
         }
@@ -303,6 +307,8 @@ impl SettingsForm {
                     proxy_mode: parse_proxy_mode(&self.ocr_llm_proxy_mode)?,
                     proxy: self.ocr_llm_proxy.clone(),
                     timeout_ms: self.ocr_llm_timeout_ms,
+                    max_tokens: self.ocr_llm_max_tokens,
+                    disable_thinking: self.ocr_llm_disable_thinking,
                 },
             },
             translate: TranslateConfig {
@@ -321,6 +327,8 @@ impl SettingsForm {
                     proxy_mode: parse_optional_proxy_mode(&self.translate_llm_proxy_mode)?,
                     proxy: optional_field(&self.translate_llm_proxy),
                     timeout_ms: self.translate_llm_timeout_ms,
+                    max_tokens: None,
+                    disable_thinking: None,
                 },
             },
             panel: PanelConfig {

@@ -30,10 +30,10 @@ impl LlmOcrEngine {
     }
 
     pub fn build_body(&self, image_data_url: &str, prompt: &str) -> Value {
-        json!({
+        let mut body = json!({
             "model": self.config.model,
             "temperature": 0,
-            "max_tokens": 2048,
+            "max_tokens": self.config.max_tokens,
             "messages": [
                 {
                     "role": "user",
@@ -43,7 +43,11 @@ impl LlmOcrEngine {
                     ]
                 }
             ]
-        })
+        });
+        if self.config.disable_thinking {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        body
     }
 
     fn prepare(&self) -> Result<(String, String)> {
@@ -144,6 +148,8 @@ mod tests {
             proxy_mode: ProxyMode::Direct,
             proxy: String::new(),
             timeout_ms: 5000,
+            max_tokens: 4096,
+            disable_thinking: false,
         }
     }
 
@@ -173,6 +179,7 @@ mod tests {
             proxy_mode: ProxyMode::Direct,
             proxy: String::new(),
             timeout_ms: 1000,
+            ..Default::default()
         });
         let err = missing_key.recognize(&image).unwrap_err();
         assert!(err.to_string().contains("SNAPREAD_TEST_MISSING_KEY_XYZ"));
@@ -185,6 +192,7 @@ mod tests {
             proxy_mode: ProxyMode::Direct,
             proxy: String::new(),
             timeout_ms: 1000,
+            ..Default::default()
         })
         .with_api_key("test-key");
         let err = missing_model.recognize(&image).unwrap_err();

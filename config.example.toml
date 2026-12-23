@@ -44,6 +44,10 @@ api_key_env = "DEEPSEEK_API_KEY"
 proxy_mode = "system"
 # proxy_mode = "custom" 时使用的代理地址, 例如 http://127.0.0.1:7890.
 proxy = ""
+# 最大输出 token 数 (推理模型会把思考 token 也算在里面, 过小会得到空回复).
+max_tokens = 4096
+# 为 true 时请求体加 "thinking": {"type": "disabled"}, 关闭推理模型思考 (更快更省, 如 magpie 的 deepseek flash 组).
+disable_thinking = false
 
 [translate]
 # 翻译引擎: inherit | google | llm
