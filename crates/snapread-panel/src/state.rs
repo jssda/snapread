@@ -3,6 +3,10 @@ use serde_json::{Map, Value};
 use snapread_core::{Result, SnapreadError};
 use std::path::Path;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelState {
@@ -10,6 +14,8 @@ pub struct PanelState {
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_positioned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,9 +132,54 @@ mod tests {
         let loaded = load_state(&path);
         assert_eq!(loaded.panel.x, Some(1));
         assert_eq!(loaded.panel.y, Some(2));
+        assert!(!loaded.panel.user_positioned);
         assert_eq!(loaded.panel.width, Some(3));
         assert_eq!(loaded.panel.height, Some(4));
         assert!(loaded.extra.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_state_without_user_positioned_is_not_positioned() {
+        let dir = test_dir("legacy-position");
+        let path = dir.join("state.json");
+        std::fs::write(
+            &path,
+            r#"{"panel":{"x":1211,"y":656,"width":1100,"height":640}}"#,
+        )
+        .unwrap();
+        let loaded = load_state(&path);
+        assert_eq!(loaded.panel.x, Some(1211));
+        assert_eq!(loaded.panel.y, Some(656));
+        assert!(!loaded.panel.user_positioned);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn user_positioned_roundtrips_as_true() {
+        let dir = test_dir("positioned");
+        let path = dir.join("state.json");
+        let mut state = StateFile::default();
+        state.panel.x = Some(300);
+        state.panel.y = Some(200);
+        state.panel.user_positioned = true;
+        save_state(&path, &state).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"user_positioned\": true"));
+        assert_eq!(load_state(&path), state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unpositioned_state_does_not_write_user_positioned_field() {
+        let dir = test_dir("unpositioned");
+        let path = dir.join("state.json");
+        let state = StateFile::default();
+        save_state(&path, &state).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("user_positioned"));
+        assert_eq!(load_state(&path), state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

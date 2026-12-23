@@ -1,6 +1,9 @@
 use crate::backend::{resolve_backend, PanelEnv, ResolvedPanelBackend};
 use crate::clipboard;
-use crate::logic::{copy_payload, CopyTarget};
+use crate::logic::{
+    clamp_position, copy_payload, drag_new_margin, margin_to_position, max_margin,
+    position_to_margin, resolve_initial_position, CopyTarget, MonitorGeometry, PanelSize, Position,
+};
 use crate::state::{load_state, save_state, StateFile};
 use gtk4 as gtk;
 use gtk4::gdk;
@@ -266,10 +269,13 @@ fn build_window(width: i32, height: i32, lang: Lang) -> Window {
     window
 }
 
-fn configure_layer_shell(window: &Window, x: i32, y: i32) {
+fn configure_layer_shell(window: &Window, monitor: Option<&gdk::Monitor>, x: i32, y: i32) {
     window.set_layer(Layer::Overlay);
     window.set_keyboard_mode(KeyboardMode::Exclusive);
     window.set_namespace(Some("snapread-panel"));
+    if let Some(monitor) = monitor {
+        window.set_monitor(Some(monitor));
+    }
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Left, true);
     window.set_anchor(Edge::Right, false);
@@ -279,17 +285,52 @@ fn configure_layer_shell(window: &Window, x: i32, y: i32) {
     window.set_exclusive_zone(0);
 }
 
-fn monitor_geometry() -> Option<(i32, i32, i32, i32)> {
+#[derive(Clone)]
+struct PanelMonitor {
+    monitor: Option<gdk::Monitor>,
+    geometry: MonitorGeometry,
+    scale: f64,
+}
+
+impl PanelMonitor {
+    fn from_gdk(monitor: gdk::Monitor) -> Self {
+        let geometry = monitor.geometry();
+        let scale = f64::from(monitor.scale_factor().max(1));
+        Self {
+            monitor: Some(monitor),
+            geometry: MonitorGeometry::new(
+                geometry.x(),
+                geometry.y(),
+                geometry.width(),
+                geometry.height(),
+            ),
+            scale,
+        }
+    }
+
+    fn fallback() -> Self {
+        Self {
+            monitor: None,
+            geometry: MonitorGeometry::new(0, 0, 1920, 1080),
+            scale: 1.0,
+        }
+    }
+}
+
+fn focused_monitor() -> Option<gdk::Monitor> {
     let display = gdk::Display::default()?;
+    if let Some(seat) = display.default_seat() {
+        if let Some(pointer) = seat.pointer() {
+            let (surface, _, _) = pointer.surface_at_position();
+            if let Some(surface) = surface {
+                if let Some(monitor) = display.monitor_at_surface(&surface) {
+                    return Some(monitor);
+                }
+            }
+        }
+    }
     let monitors = display.monitors();
-    let monitor = monitors.item(0)?.downcast::<gdk::Monitor>().ok()?;
-    let geometry = monitor.geometry();
-    Some((
-        geometry.x(),
-        geometry.y(),
-        geometry.width(),
-        geometry.height(),
-    ))
+    monitors.item(0)?.downcast::<gdk::Monitor>().ok()
 }
 
 fn build_engine_dropdown(values: &[String], current: &str) -> (DropDown, Vec<String>) {
@@ -385,17 +426,32 @@ fn run_panel(
     } else {
         StateFile::default()
     }));
-    let (saved_x, saved_y, saved_width, saved_height) = {
+    let (saved_x, saved_y, saved_width, saved_height, saved_user_positioned) = {
         let store = state_store.borrow();
         (
             store.panel.x,
             store.panel.y,
             store.panel.width,
             store.panel.height,
+            store.panel.user_positioned,
         )
     };
     let default_width = saved_width.unwrap_or(1100).max(400);
     let default_height = saved_height.unwrap_or(640).max(300);
+    let panel_size = PanelSize::new(default_width, default_height);
+    let monitor = focused_monitor()
+        .map(PanelMonitor::from_gdk)
+        .unwrap_or_else(PanelMonitor::fallback);
+    let saved_position = if saved_user_positioned {
+        match (saved_x, saved_y) {
+            (Some(x), Some(y)) => Some(Position::new(x, y)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let initial_position = resolve_initial_position(saved_position, monitor.geometry, panel_size);
+    let initial_margin = position_to_margin(initial_position, monitor.geometry, monitor.scale);
 
     let mut use_layer = resolved == ResolvedPanelBackend::GtkLayer;
     let window = if use_layer {
@@ -413,24 +469,12 @@ fn run_panel(
     };
 
     let (initial_x, initial_y) = if use_layer {
-        match (saved_x, saved_y) {
-            (Some(x), Some(y)) => (x.max(0), y.max(0)),
-            _ => {
-                if let Some((mx, my, mw, mh)) = monitor_geometry() {
-                    (
-                        (mx + (mw - default_width).max(0) / 2).max(0),
-                        (my + (mh - default_height).max(0) / 2).max(0),
-                    )
-                } else {
-                    (100, 100)
-                }
-            }
-        }
+        (initial_margin.x, initial_margin.y)
     } else {
-        (saved_x.unwrap_or(0), saved_y.unwrap_or(0))
+        (0, 0)
     };
     if use_layer {
-        configure_layer_shell(&window, initial_x, initial_y);
+        configure_layer_shell(&window, monitor.monitor.as_ref(), initial_x, initial_y);
     }
 
     let outcome: Rc<RefCell<Option<PanelOutcome>>> = Rc::new(RefCell::new(None));
@@ -452,43 +496,77 @@ fn run_panel(
     header.append(&title_label);
     header.append(&close_button);
 
-    let current_pos = Rc::new(Cell::new((initial_x, initial_y)));
+    let current_margin = Rc::new(Cell::new(initial_margin));
     if use_layer {
         let drag = GestureDrag::new();
-        let drag_start = Rc::new(Cell::new((initial_x, initial_y)));
+        let drag_start = Rc::new(Cell::new(initial_margin));
+        let drag_moved = Rc::new(Cell::new(false));
         {
             let drag_start = drag_start.clone();
-            let current_pos = current_pos.clone();
+            let drag_moved = drag_moved.clone();
+            let current_margin = current_margin.clone();
             drag.connect_drag_begin(move |_, _, _| {
-                drag_start.set(current_pos.get());
+                drag_start.set(current_margin.get());
+                drag_moved.set(false);
             });
         }
         {
             let drag_start = drag_start.clone();
-            let current_pos = current_pos.clone();
+            let drag_moved = drag_moved.clone();
+            let current_margin = current_margin.clone();
             let window = window.clone();
+            let monitor_geometry = monitor.geometry;
+            let fallback_size = panel_size;
             drag.connect_drag_update(move |_, offset_x, offset_y| {
-                let (start_x, start_y) = drag_start.get();
-                let x = (start_x + offset_x.round() as i32).max(0);
-                let y = (start_y + offset_y.round() as i32).max(0);
-                window.set_margin(Edge::Left, x);
-                window.set_margin(Edge::Top, y);
-                current_pos.set((x, y));
+                if offset_x != 0.0 || offset_y != 0.0 {
+                    drag_moved.set(true);
+                }
+                let scale = f64::from(window.scale_factor().max(1));
+                let width = window.width();
+                let height = window.height();
+                let size = if width > 0 && height > 0 {
+                    PanelSize::new(width, height)
+                } else {
+                    fallback_size
+                };
+                let bounds = max_margin(monitor_geometry, size, scale);
+                let next = drag_new_margin(drag_start.get(), offset_x, offset_y, scale, bounds);
+                window.set_margin(Edge::Left, next.x);
+                window.set_margin(Edge::Top, next.y);
+                current_margin.set(next);
             });
         }
         {
-            let current_pos = current_pos.clone();
+            let current_margin = current_margin.clone();
+            let drag_moved = drag_moved.clone();
             let state_store = state_store.clone();
             let state_path = panel.state_path.clone();
             let remember_position = panel.remember_position;
+            let window = window.clone();
+            let monitor_geometry = monitor.geometry;
+            let fallback_size = panel_size;
             drag.connect_drag_end(move |_, _, _| {
-                if !remember_position {
+                if !remember_position || !drag_moved.get() {
                     return;
                 }
-                let (x, y) = current_pos.get();
+                let scale = f64::from(window.scale_factor().max(1));
+                let width = window.width();
+                let height = window.height();
+                let size = if width > 0 && height > 0 {
+                    PanelSize::new(width, height)
+                } else {
+                    fallback_size
+                };
+                let raw = margin_to_position(current_margin.get(), monitor_geometry, scale);
+                let clamped = clamp_position(raw, size, monitor_geometry);
+                let final_margin = position_to_margin(clamped, monitor_geometry, scale);
+                window.set_margin(Edge::Left, final_margin.x);
+                window.set_margin(Edge::Top, final_margin.y);
+                current_margin.set(final_margin);
                 let mut store = state_store.borrow_mut();
-                store.panel.x = Some(x);
-                store.panel.y = Some(y);
+                store.panel.x = Some(clamped.x);
+                store.panel.y = Some(clamped.y);
+                store.panel.user_positioned = true;
                 let _ = save_state(&state_path, &store);
             });
         }
@@ -847,10 +925,9 @@ fn run_panel(
         if height > 0 {
             store.panel.height = Some(height);
         }
-        if use_layer {
-            let (x, y) = current_pos.get();
-            store.panel.x = Some(x);
-            store.panel.y = Some(y);
+        if !store.panel.user_positioned {
+            store.panel.x = None;
+            store.panel.y = None;
         }
         let _ = save_state(&panel.state_path, &store);
     }
