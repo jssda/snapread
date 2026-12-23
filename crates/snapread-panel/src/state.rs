@@ -10,6 +10,7 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelState {
+    // 兼容旧版与显式 gtk-layer 的位置字段；普通窗口忽略且不再写入。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -22,6 +23,18 @@ pub struct PanelState {
     pub height: Option<i32>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+pub fn apply_normal_window_size(state: &mut StateFile, width: i32, height: i32) {
+    if width > 0 {
+        state.panel.width = Some(width);
+    }
+    if height > 0 {
+        state.panel.height = Some(height);
+    }
+    state.panel.x = None;
+    state.panel.y = None;
+    state.panel.user_positioned = false;
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -180,6 +193,39 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("user_positioned"));
         assert_eq!(load_state(&path), state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normal_window_state_persists_only_size() {
+        let dir = test_dir("normal-window");
+        let path = dir.join("state.json");
+        let mut state = StateFile::default();
+        state.panel.x = Some(300);
+        state.panel.y = Some(200);
+        state.panel.user_positioned = true;
+        state.panel.width = Some(900);
+        state.panel.height = Some(500);
+        state
+            .extra
+            .insert("last_mode".into(), Value::String("full".into()));
+
+        apply_normal_window_size(&mut state, 1200, 700);
+        save_state(&path, &state).unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"width\": 1200"));
+        assert!(raw.contains("\"height\": 700"));
+        assert!(!raw.contains("\"x\""));
+        assert!(!raw.contains("\"y\""));
+        assert!(!raw.contains("user_positioned"));
+        let loaded = load_state(&path);
+        assert_eq!(loaded.panel.width, Some(1200));
+        assert_eq!(loaded.panel.height, Some(700));
+        assert_eq!(loaded.panel.x, None);
+        assert_eq!(loaded.panel.y, None);
+        assert!(!loaded.panel.user_positioned);
+        assert_eq!(loaded.extra["last_mode"], "full");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

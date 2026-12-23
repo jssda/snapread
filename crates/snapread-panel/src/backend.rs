@@ -76,9 +76,7 @@ pub fn resolve_backend(configured: PanelBackend, env: &PanelEnv) -> Result<Resol
             }
         }
         PanelBackend::Auto => {
-            if layer_available {
-                Ok(ResolvedPanelBackend::GtkLayer)
-            } else if has_display {
+            if has_display {
                 Ok(ResolvedPanelBackend::GtkWindow)
             } else {
                 Ok(ResolvedPanelBackend::None)
@@ -106,11 +104,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_selects_layer_on_wlroots_wayland() {
+    fn auto_selects_window_even_on_wlroots_wayland() {
         let env = env(true, false, false, true);
         assert_eq!(
             resolve_backend(PanelBackend::Auto, &env).unwrap(),
-            ResolvedPanelBackend::GtkLayer
+            ResolvedPanelBackend::GtkWindow
         );
         assert_eq!(
             resolve_backend(PanelBackend::GtkLayer, &env).unwrap(),

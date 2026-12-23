@@ -2,9 +2,10 @@ use crate::backend::{resolve_backend, PanelEnv, ResolvedPanelBackend};
 use crate::clipboard;
 use crate::logic::{
     clamp_position, copy_payload, drag_new_margin, margin_to_position, max_margin,
-    position_to_margin, resolve_initial_position, CopyTarget, MonitorGeometry, PanelSize, Position,
+    pointer_on_monitor, position_to_margin, resolve_initial_position, CopyTarget, MonitorGeometry,
+    PanelSize, Pointer, Position,
 };
-use crate::state::{load_state, save_state, StateFile};
+use crate::state::{apply_normal_window_size, load_state, save_state, StateFile};
 use gtk4 as gtk;
 use gtk4::gdk;
 use gtk4::glib;
@@ -33,6 +34,7 @@ use std::time::Duration;
 static THEME_INIT: Once = Once::new();
 
 const UPDATE_POLL_MS: u64 = 40;
+const PANEL_APP_ID: &str = "snapread";
 
 #[derive(Debug, Clone)]
 pub struct GtkPanel {
@@ -226,10 +228,12 @@ fn render_panel(widgets: &PanelWidgets, state: &PanelUiState) {
 }
 
 fn ensure_gtk() -> Result<()> {
-    if gtk::is_initialized() {
-        return Ok(());
+    if !gtk::is_initialized() {
+        gtk::init().map_err(|err| SnapreadError::Unavailable(format!("GTK 初始化失败: {err}")))?;
     }
-    gtk::init().map_err(|err| SnapreadError::Unavailable(format!("GTK 初始化失败: {err}")))
+    // Wayland 下未设置 GtkApplication 时 app_id 取 GLib prgname，显式固定供合成器窗口规则匹配。
+    glib::set_prgname(Some(PANEL_APP_ID));
+    Ok(())
 }
 
 fn install_theme() {
@@ -289,13 +293,11 @@ fn configure_layer_shell(window: &Window, monitor: Option<&gdk::Monitor>, x: i32
 struct PanelMonitor {
     monitor: Option<gdk::Monitor>,
     geometry: MonitorGeometry,
-    scale: f64,
 }
 
 impl PanelMonitor {
     fn from_gdk(monitor: gdk::Monitor) -> Self {
         let geometry = monitor.geometry();
-        let scale = f64::from(monitor.scale_factor().max(1));
         Self {
             monitor: Some(monitor),
             geometry: MonitorGeometry::new(
@@ -304,7 +306,6 @@ impl PanelMonitor {
                 geometry.width(),
                 geometry.height(),
             ),
-            scale,
         }
     }
 
@@ -312,7 +313,6 @@ impl PanelMonitor {
         Self {
             monitor: None,
             geometry: MonitorGeometry::new(0, 0, 1920, 1080),
-            scale: 1.0,
         }
     }
 }
@@ -331,6 +331,14 @@ fn focused_monitor() -> Option<gdk::Monitor> {
     }
     let monitors = display.monitors();
     monitors.item(0)?.downcast::<gdk::Monitor>().ok()
+}
+
+fn window_pointer_from_gesture(gesture: &GestureDrag) -> Option<Pointer> {
+    let event = gesture
+        .current_event()
+        .or_else(|| gesture.last_event(None))?;
+    let (x, y) = event.position()?;
+    Some(Pointer::new(x, y))
 }
 
 fn build_engine_dropdown(values: &[String], current: &str) -> (DropDown, Vec<String>) {
@@ -410,11 +418,11 @@ fn run_panel(
 ) -> Result<PanelOutcome> {
     ensure_gtk()?;
     let mut env = PanelEnv::detect();
-    env.layer_shell_supported = if env.wayland_display && !env.gnome {
-        gtk4_layer_shell::is_supported()
+    if panel.configured == PanelBackend::GtkLayer && env.wayland_display && !env.gnome {
+        env.layer_shell_supported = gtk4_layer_shell::is_supported();
     } else {
-        false
-    };
+        env.layer_shell_supported = false;
+    }
     let resolved = resolve_backend(panel.configured, &env)?;
     if resolved == ResolvedPanelBackend::None {
         return Ok(PanelOutcome::Closed);
@@ -426,32 +434,12 @@ fn run_panel(
     } else {
         StateFile::default()
     }));
-    let (saved_x, saved_y, saved_width, saved_height, saved_user_positioned) = {
+    let (saved_width, saved_height) = {
         let store = state_store.borrow();
-        (
-            store.panel.x,
-            store.panel.y,
-            store.panel.width,
-            store.panel.height,
-            store.panel.user_positioned,
-        )
+        (store.panel.width, store.panel.height)
     };
     let default_width = saved_width.unwrap_or(1100).max(400);
     let default_height = saved_height.unwrap_or(640).max(300);
-    let panel_size = PanelSize::new(default_width, default_height);
-    let monitor = focused_monitor()
-        .map(PanelMonitor::from_gdk)
-        .unwrap_or_else(PanelMonitor::fallback);
-    let saved_position = if saved_user_positioned {
-        match (saved_x, saved_y) {
-            (Some(x), Some(y)) => Some(Position::new(x, y)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let initial_position = resolve_initial_position(saved_position, monitor.geometry, panel_size);
-    let initial_margin = position_to_margin(initial_position, monitor.geometry, monitor.scale);
 
     let mut use_layer = resolved == ResolvedPanelBackend::GtkLayer;
     let window = if use_layer {
@@ -468,14 +456,36 @@ fn run_panel(
         build_window(default_width, default_height, panel.lang)
     };
 
-    let (initial_x, initial_y) = if use_layer {
-        (initial_margin.x, initial_margin.y)
+    let layer_setup = if use_layer {
+        let (saved_x, saved_y, saved_user_positioned) = {
+            let store = state_store.borrow();
+            (store.panel.x, store.panel.y, store.panel.user_positioned)
+        };
+        let panel_size = PanelSize::new(default_width, default_height);
+        let monitor = focused_monitor()
+            .map(PanelMonitor::from_gdk)
+            .unwrap_or_else(PanelMonitor::fallback);
+        let saved_position = if saved_user_positioned {
+            match (saved_x, saved_y) {
+                (Some(x), Some(y)) => Some(Position::new(x, y)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let initial_position =
+            resolve_initial_position(saved_position, monitor.geometry, panel_size);
+        let initial_margin = position_to_margin(initial_position, monitor.geometry);
+        configure_layer_shell(
+            &window,
+            monitor.monitor.as_ref(),
+            initial_margin.x,
+            initial_margin.y,
+        );
+        Some((monitor, panel_size, initial_margin))
     } else {
-        (0, 0)
+        None
     };
-    if use_layer {
-        configure_layer_shell(&window, monitor.monitor.as_ref(), initial_x, initial_y);
-    }
 
     let outcome: Rc<RefCell<Option<PanelOutcome>>> = Rc::new(RefCell::new(None));
     let main_loop = glib::MainLoop::new(None, false);
@@ -496,32 +506,42 @@ fn run_panel(
     header.append(&title_label);
     header.append(&close_button);
 
-    let current_margin = Rc::new(Cell::new(initial_margin));
     if use_layer {
+        let (monitor, fallback_size, initial_margin) =
+            layer_setup.expect("layer setup must exist when use_layer is true");
+        let current_margin = Rc::new(Cell::new(initial_margin));
         let drag = GestureDrag::new();
-        let drag_start = Rc::new(Cell::new(initial_margin));
+        let drag_start_margin = Rc::new(Cell::new(initial_margin));
+        let drag_start_pointer: Rc<Cell<Option<Pointer>>> = Rc::new(Cell::new(None));
         let drag_moved = Rc::new(Cell::new(false));
         {
-            let drag_start = drag_start.clone();
+            let drag_start_margin = drag_start_margin.clone();
+            let drag_start_pointer = drag_start_pointer.clone();
             let drag_moved = drag_moved.clone();
             let current_margin = current_margin.clone();
-            drag.connect_drag_begin(move |_, _, _| {
-                drag_start.set(current_margin.get());
+            drag.connect_drag_begin(move |gesture, _, _| {
+                drag_start_margin.set(current_margin.get());
+                drag_start_pointer.set(
+                    window_pointer_from_gesture(gesture)
+                        .map(|pointer| pointer_on_monitor(current_margin.get(), pointer)),
+                );
                 drag_moved.set(false);
             });
         }
         {
-            let drag_start = drag_start.clone();
+            let drag_start_margin = drag_start_margin.clone();
+            let drag_start_pointer = drag_start_pointer.clone();
             let drag_moved = drag_moved.clone();
             let current_margin = current_margin.clone();
             let window = window.clone();
             let monitor_geometry = monitor.geometry;
-            let fallback_size = panel_size;
-            drag.connect_drag_update(move |_, offset_x, offset_y| {
-                if offset_x != 0.0 || offset_y != 0.0 {
-                    drag_moved.set(true);
-                }
-                let scale = f64::from(window.scale_factor().max(1));
+            drag.connect_drag_update(move |gesture, _, _| {
+                let Some(pointer_in_window) = window_pointer_from_gesture(gesture) else {
+                    return;
+                };
+                let Some(start_pointer) = drag_start_pointer.get() else {
+                    return;
+                };
                 let width = window.width();
                 let height = window.height();
                 let size = if width > 0 && height > 0 {
@@ -529,8 +549,17 @@ fn run_panel(
                 } else {
                     fallback_size
                 };
-                let bounds = max_margin(monitor_geometry, size, scale);
-                let next = drag_new_margin(drag_start.get(), offset_x, offset_y, scale, bounds);
+                let bounds = max_margin(monitor_geometry, size);
+                let current_pointer = pointer_on_monitor(current_margin.get(), pointer_in_window);
+                let next = drag_new_margin(
+                    drag_start_margin.get(),
+                    start_pointer,
+                    current_pointer,
+                    bounds,
+                );
+                if next != current_margin.get() {
+                    drag_moved.set(true);
+                }
                 window.set_margin(Edge::Left, next.x);
                 window.set_margin(Edge::Top, next.y);
                 current_margin.set(next);
@@ -544,12 +573,10 @@ fn run_panel(
             let remember_position = panel.remember_position;
             let window = window.clone();
             let monitor_geometry = monitor.geometry;
-            let fallback_size = panel_size;
             drag.connect_drag_end(move |_, _, _| {
                 if !remember_position || !drag_moved.get() {
                     return;
                 }
-                let scale = f64::from(window.scale_factor().max(1));
                 let width = window.width();
                 let height = window.height();
                 let size = if width > 0 && height > 0 {
@@ -557,9 +584,9 @@ fn run_panel(
                 } else {
                     fallback_size
                 };
-                let raw = margin_to_position(current_margin.get(), monitor_geometry, scale);
+                let raw = margin_to_position(current_margin.get(), monitor_geometry);
                 let clamped = clamp_position(raw, size, monitor_geometry);
-                let final_margin = position_to_margin(clamped, monitor_geometry, scale);
+                let final_margin = position_to_margin(clamped, monitor_geometry);
                 window.set_margin(Edge::Left, final_margin.x);
                 window.set_margin(Edge::Top, final_margin.y);
                 current_margin.set(final_margin);
@@ -919,15 +946,19 @@ fn run_panel(
         let width = window.width();
         let height = window.height();
         let mut store = state_store.borrow_mut();
-        if width > 0 {
-            store.panel.width = Some(width);
-        }
-        if height > 0 {
-            store.panel.height = Some(height);
-        }
-        if !store.panel.user_positioned {
-            store.panel.x = None;
-            store.panel.y = None;
+        if use_layer {
+            if width > 0 {
+                store.panel.width = Some(width);
+            }
+            if height > 0 {
+                store.panel.height = Some(height);
+            }
+            if !store.panel.user_positioned {
+                store.panel.x = None;
+                store.panel.y = None;
+            }
+        } else {
+            apply_normal_window_size(&mut store, width, height);
         }
         let _ = save_state(&panel.state_path, &store);
     }

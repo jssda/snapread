@@ -57,11 +57,15 @@ impl Position {
     }
 }
 
-fn normalized_scale(scale: f64) -> f64 {
-    if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Pointer {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
     }
 }
 
@@ -94,41 +98,38 @@ pub fn resolve_initial_position(
     }
 }
 
-// layer-shell 的 margin 按 surface 物理像素生效，而 GTK 的窗口/显示器几何与拖拽 offset 都是应用像素。
-pub fn position_to_margin(position: Position, monitor: MonitorGeometry, scale: f64) -> Position {
-    let scale = normalized_scale(scale);
+// gtk4-layer-shell 把 margin 原样传给 zwlr_layer_surface_v1.set_margin，与 GTK 几何同为逻辑像素。
+pub fn position_to_margin(position: Position, monitor: MonitorGeometry) -> Position {
+    Position::new(position.x - monitor.x, position.y - monitor.y)
+}
+
+pub fn margin_to_position(margin: Position, monitor: MonitorGeometry) -> Position {
+    Position::new(monitor.x + margin.x, monitor.y + margin.y)
+}
+
+pub fn max_margin(monitor: MonitorGeometry, panel: PanelSize) -> Position {
     Position::new(
-        (((position.x - monitor.x) as f64) * scale).round() as i32,
-        (((position.y - monitor.y) as f64) * scale).round() as i32,
+        (monitor.width - panel.width).max(0),
+        (monitor.height - panel.height).max(0),
     )
 }
 
-pub fn margin_to_position(margin: Position, monitor: MonitorGeometry, scale: f64) -> Position {
-    let scale = normalized_scale(scale);
-    Position::new(
-        monitor.x + ((margin.x as f64) / scale).round() as i32,
-        monitor.y + ((margin.y as f64) / scale).round() as i32,
+pub fn pointer_on_monitor(margin: Position, pointer_in_window: Pointer) -> Pointer {
+    Pointer::new(
+        f64::from(margin.x) + pointer_in_window.x,
+        f64::from(margin.y) + pointer_in_window.y,
     )
 }
 
-pub fn max_margin(monitor: MonitorGeometry, panel: PanelSize, scale: f64) -> Position {
-    let scale = normalized_scale(scale);
-    Position::new(
-        (((monitor.width - panel.width).max(0) as f64) * scale).round() as i32,
-        (((monitor.height - panel.height).max(0) as f64) * scale).round() as i32,
-    )
-}
-
+// 用绝对指针位置计算 margin，避免拖动时窗口位移反过来改变相对 offset 造成反馈环。
 pub fn drag_new_margin(
-    start: Position,
-    offset_x: f64,
-    offset_y: f64,
-    scale: f64,
+    start_margin: Position,
+    start_pointer: Pointer,
+    current_pointer: Pointer,
     bounds: Position,
 ) -> Position {
-    let scale = normalized_scale(scale);
-    let x = (start.x as f64 + offset_x * scale).round() as i32;
-    let y = (start.y as f64 + offset_y * scale).round() as i32;
+    let x = (f64::from(start_margin.x) + (current_pointer.x - start_pointer.x)).round() as i32;
+    let y = (f64::from(start_margin.y) + (current_pointer.y - start_pointer.y)).round() as i32;
     Position::new(x.clamp(0, bounds.x.max(0)), y.clamp(0, bounds.y.max(0)))
 }
 
@@ -237,75 +238,69 @@ mod tests {
     }
 
     #[test]
-    fn position_and_margin_convert_with_scale() {
+    fn position_and_margin_convert_in_logical_pixels() {
         let monitor = MonitorGeometry::new(0, 0, 1920, 1080);
         let panel = PanelSize::new(1100, 640);
         let centered = centered_position(monitor, panel);
 
-        assert_eq!(max_margin(monitor, panel, 1.0), Position::new(820, 440));
-        assert_eq!(max_margin(monitor, panel, 2.0), Position::new(1640, 880));
+        assert_eq!(max_margin(monitor, panel), Position::new(820, 440));
         assert_eq!(
-            position_to_margin(centered, monitor, 1.0),
+            position_to_margin(centered, monitor),
             Position::new(410, 220)
         );
         assert_eq!(
-            position_to_margin(centered, monitor, 2.0),
-            Position::new(820, 440)
-        );
-        assert_eq!(
-            margin_to_position(Position::new(820, 440), monitor, 2.0),
+            margin_to_position(Position::new(410, 220), monitor),
             centered
         );
 
         let secondary = MonitorGeometry::new(1920, 0, 2560, 1440);
         let global = Position::new(2650, 400);
-        let margin = position_to_margin(global, secondary, 2.0);
-        assert_eq!(margin, Position::new(1460, 800));
-        assert_eq!(margin_to_position(margin, secondary, 2.0), global);
+        let margin = position_to_margin(global, secondary);
+        assert_eq!(margin, Position::new(730, 400));
+        assert_eq!(margin_to_position(margin, secondary), global);
     }
 
     #[test]
-    fn drag_margin_scale_one_is_one_to_one() {
-        let start = Position::new(100, 200);
+    fn drag_absolute_pointer_is_one_to_one() {
+        let start_margin = Position::new(100, 200);
         let bounds = Position::new(1000, 900);
+        let start_pointer = pointer_on_monitor(start_margin, Pointer::new(50.0, 30.0));
+        let moved_pointer = Pointer::new(start_pointer.x + 120.0, start_pointer.y - 70.0);
         assert_eq!(
-            drag_new_margin(start, 100.0, -50.0, 1.0, bounds),
-            Position::new(200, 150)
+            drag_new_margin(start_margin, start_pointer, moved_pointer, bounds),
+            Position::new(220, 130)
         );
+        let far_left = Pointer::new(start_pointer.x - 500.0, start_pointer.y - 500.0);
         assert_eq!(
-            drag_new_margin(start, -500.0, -500.0, 1.0, bounds),
+            drag_new_margin(start_margin, start_pointer, far_left, bounds),
             Position::new(0, 0)
         );
+        let far_right = Pointer::new(start_pointer.x + 5000.0, start_pointer.y + 5000.0);
         assert_eq!(
-            drag_new_margin(start, 5000.0, 5000.0, 1.0, bounds),
+            drag_new_margin(start_margin, start_pointer, far_right, bounds),
             Position::new(1000, 900)
         );
     }
 
     #[test]
-    fn drag_margin_scale_two_converts_logical_offset_to_physical_margin() {
-        let start = Position::new(100, 200);
-        let bounds = Position::new(1640, 880);
-        // GTK 拖拽 offset 为应用像素；scale=2 时 50 应用像素对应 100 屏幕像素。
+    fn drag_absolute_pointer_stabilizes_after_window_moves() {
+        let start_margin = Position::new(100, 200);
+        let bounds = Position::new(1000, 900);
+        let start_pointer = pointer_on_monitor(start_margin, Pointer::new(50.0, 40.0));
+        assert_eq!(start_pointer, Pointer::new(150.0, 240.0));
+
+        // 指针移动到屏幕 (210, 190)，窗口尚未移动时窗口内坐标为 (110, -10)。
+        let before_move = pointer_on_monitor(start_margin, Pointer::new(110.0, -10.0));
+        assert_eq!(before_move, Pointer::new(210.0, 190.0));
+        let next = drag_new_margin(start_margin, start_pointer, before_move, bounds);
+        assert_eq!(next, Position::new(160, 150));
+
+        // 窗口移到 next 后，同一屏幕指针在窗口内坐标变为 (50, 40)，再次计算仍得到 next。
+        let after_move = pointer_on_monitor(next, Pointer::new(50.0, 40.0));
+        assert_eq!(after_move, Pointer::new(210.0, 190.0));
         assert_eq!(
-            drag_new_margin(start, 50.0, -25.0, 2.0, bounds),
-            Position::new(200, 150)
-        );
-        assert_eq!(
-            drag_new_margin(start, 100.0, -50.0, 2.0, bounds),
-            Position::new(300, 100)
-        );
-        assert_eq!(
-            drag_new_margin(start, 12.5, 0.0, 2.0, bounds),
-            Position::new(125, 200)
-        );
-        assert_eq!(
-            drag_new_margin(start, -5000.0, -5000.0, 2.0, bounds),
-            Position::new(0, 0)
-        );
-        assert_eq!(
-            drag_new_margin(start, 5000.0, 5000.0, 2.0, bounds),
-            Position::new(1640, 880)
+            drag_new_margin(start_margin, start_pointer, after_move, bounds),
+            next
         );
     }
 }
