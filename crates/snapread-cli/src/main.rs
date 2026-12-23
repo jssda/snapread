@@ -1006,7 +1006,7 @@ fn cmd_capture(args: CaptureArgs, config: &Config, lang: Lang, no_panel: bool) -
                 target_lang.clone(),
             )
         };
-        let _ = notify_panel_start("notify-send", &tr(lang, "notify.ocr_started"));
+        let _ = notify_panel_start("notify-send", tr(lang, "notify.ocr_started"));
         worker.start(job);
         let panel = GtkPanel::new(&config.panel, lang);
         let panel_result = panel.show_live(&model, &capture.path, update_rx, worker);
